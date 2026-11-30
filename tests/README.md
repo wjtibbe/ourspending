@@ -18,6 +18,7 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/transaction-time.test.ts
     node tests/expense-display.test.js
     node tests/sync-health.test.js
+    node tests/retention-jobs.test.js
 
 `categories.test.ts` covers the mapping layer: multilingual aliases, MCC codes,
 resolution priority, deactivated household categories, and the guarantee that
@@ -338,6 +339,22 @@ exact-match branches, because they never call the conversion function at all;
 a direct (unconverted) payment and a plain manual expense both behave exactly
 as they did before this module existed, with no secondary line when the
 currencies already match.
+
+`retention-jobs.test.js` reads SQL rather than running it, the same way
+`transaction-time.test.ts` asserts the hourly cron contract — there is no
+Postgres here, and the shape of the file is exactly where the bug was. Both
+purge functions shipped months ago and were correct; what was missing was any
+live `cron.schedule()` for either of them, so the seven-day retention
+`email_import.sql` promises was never enforced. The tests strip comments before
+asserting, because a schedule that exists only inside a comment is the precise
+failure being prevented. They also pin the two job names, their commands, the
+staggered daily schedules, unschedule-before-schedule idempotence, that
+`pg_net` and Vault are *not* required (unlike the Gmail job these make no HTTP
+call, so demanding either would leave them uninstalled), that the installer
+stays `security definer` with a pinned `search_path` and `service_role` as its
+only grantee, and that the migration remains additive — no `drop`, no
+`truncate`, no `alter table`, and no live statement touching
+`gmail-hourly-sync`.
 
 ## Database-level verification
 

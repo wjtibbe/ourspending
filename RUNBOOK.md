@@ -34,11 +34,12 @@ Expect project ref `cleeaaqyhmevacsfjawi` and a Local/Remote table. If it says
 `LegacyProjectNotLinkedError`, you are not in a linked environment — stop here
 and run `npx supabase link --project-ref cleeaaqyhmevacsfjawi` first.
 
-All fifteen migrations up to `20260824110000_cron_health` should show as
-applied on Remote. If the last four are local-only, CI/CD has not deployed
-them: check **Actions → Deploy to Supabase (production)**, and confirm the
-repository variable `PRODUCTION_DEPLOY_ENABLED` is `true`. Prefer re-running
-that workflow over `db push` by hand, so `main` stays the source of truth.
+Every migration in `supabase/migrations/` should show as applied on Remote —
+the newest is `20261130120000_retention_jobs`. If any are local-only, CI/CD has
+not deployed them: check **Actions → Deploy to Supabase (production)**, and
+confirm the repository variable `PRODUCTION_DEPLOY_ENABLED` is `true`. Prefer
+re-running that workflow over `db push` by hand, so `main` stays the source of
+truth.
 
 ## Step 2 — see what is already configured
 
@@ -158,6 +159,41 @@ One row. If you see two, something scheduled outside
 `ensure_gmail_hourly_sync()`; remove the stray one with
 `select cron.unschedule(<jobid>);` and re-run step 5.
 
+## Step 6b — confirm the retention jobs are installed
+
+`20261130120000_retention_jobs` installs these on apply, so normally there is
+nothing to do here — just confirm:
+
+```sql
+select jobname, schedule, active
+  from cron.job
+ where jobname in ('purge-email-raw-content', 'purge-email-import-oauth-states')
+ order by jobname;
+```
+
+Two rows, both active, at `40 3 * * *` and `20 3 * * *`. If they are missing,
+`pg_cron` was absent when the migration ran (step 5 installs it); re-assert
+with:
+
+```sql
+select public.ensure_retention_jobs();   -- expect: scheduled_2
+```
+
+These two jobs are why the seven-day retention on diagnostic message bodies is
+an actual guarantee rather than a comment. For months it was only a comment:
+both purge functions shipped, neither was ever scheduled. To check the backlog
+is draining:
+
+```sql
+select count(*) from public.email_import_messages
+ where raw_content_expires_at is not null
+   and raw_content_expires_at <= now()
+   and (raw_text is not null or raw_html is not null);
+```
+
+Should reach 0 within a day. To clear it immediately:
+`select public.purge_expired_email_raw_content();`
+
 ## Step 7 — household timezone
 
 Preferred: **Settings → Household → Household timezone** in the app. The field
@@ -191,6 +227,52 @@ that produced an expense.
 Afterwards, run a manual sync from Settings and check
 `supabase/ledger_status.sql`.
 
+## Step 9 — backfill after an outage longer than 8 days
+
+**Read this if the Gmail connection was broken for more than a week.** It is
+the step most likely to be needed and the easiest to miss.
+
+Discovery asks Gmail for `newer_than:8d` (see `buildWiseQuery()` in
+`_shared/gmail.ts`). That window survives a multi-day outage, but **not** a
+longer one. Reconnecting after a three-week outage imports the last 8 days and
+silently leaves the rest behind — there is no error, because from the importer's
+point of view there was simply nothing older in range.
+
+Widen the window for one run with the `GMAIL_LOOKBACK_DAYS` override:
+
+```bash
+npx supabase secrets set GMAIL_LOOKBACK_DAYS=45
+npx supabase functions deploy gmail-sync    # secrets are picked up on deploy
+```
+
+Then press **Sync now** in Settings, once, and watch the result. Afterwards put
+it back:
+
+```bash
+npx supabase secrets unset GMAIL_LOOKBACK_DAYS
+npx supabase functions deploy gmail-sync
+```
+
+Choose a number that covers the whole gap with room to spare — 45 for a
+three-week outage. Two things make this safe rather than risky:
+
+* **Re-importing is a no-op.** All four dedupe layers are keyed per connection
+  and independent of the window: layer 1 claims each Gmail message id before
+  any work is done, and layers 2–4 (RFC Message-ID, external reference,
+  fingerprint) catch anything that slips past. A wide window re-sees messages
+  it has already imported and imports each exactly once.
+* **Dates come from the message, not from the run.** `resolveOccurredAt()`
+  prefers the amount's own timestamp, then Gmail's `internalDate`, and only
+  falls back to sync time. A purchase backfilled weeks late still files on the
+  day it happened, in the household timezone from step 7.
+
+Leave the override in place no longer than the backfill needs: the hourly cron
+uses the same window, so a permanent 45 days means re-listing six weeks of mail
+every hour for no benefit.
+
+Afterwards, check `supabase/ledger_status.sql` for rows stuck at `received` or
+`failed`.
+
 ---
 
 ## What "done" looks like
@@ -199,3 +281,7 @@ Afterwards, run a manual sync from Settings and check
 * Gmail imports appear without pressing Sync now
 * A late-evening purchase lands on the correct local calendar day
 * `supabase/ledger_status.sql` shows no rows stuck at `received` / `failed`
+* Three cron jobs total: `gmail-hourly-sync`, `purge-email-raw-content`,
+  `purge-email-import-oauth-states`
+* No message bodies left past expiry (the count in step 6b is 0)
+* If there was an outage: nothing missing from the gap — step 9
