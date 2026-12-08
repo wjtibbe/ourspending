@@ -281,29 +281,17 @@ console.log("\n-- a household can actually be used end to end --");
     setupError === null, setupError ?? "");
   check("the caller was placed in slot 0",
     scalar(`select slot::text from public.profiles where id='${UID}'`) === "0");
-  // KNOWN DEFECT, asserted so it cannot change unnoticed.
-  //
-  // create_household() means to mint a strong code:
-  //     set invite_code = encode(gen_random_bytes(6), 'hex')   -- 12 hex, 48 bits
-  //   where id = v_id and (invite_code is null or btrim(invite_code) = '')
-  //
-  // but households.invite_code is NOT NULL with
-  // `default substr(md5(random()::text), 1, 8)`, so by the time that UPDATE
-  // runs the column is already populated and the WHERE never matches. The
-  // household keeps an 8-character, 32-bit code from random(), which is not a
-  // cryptographic generator -- and the invite code is the only thing between
-  // a stranger and a household's complete financial history.
-  //
-  // It also explains why 20261208120000's search_path bug was invisible in
-  // production: gen_random_bytes is never reached, so its absence never
-  // raised. The two defects hid each other.
-  //
-  // When this is fixed, this assertion SHOULD fail. Change it to expect 12.
+  // This assertion used to expect 8, documenting the defect: the old
+  // `default substr(md5(random()::text), 1, 8)` is NOT NULL, so
+  // create_household()'s `where invite_code is null or btrim(...) = ''`
+  // never matched and its strong value was never written. 20261208130000
+  // fixed it by making the default strong AND naming the code explicitly in
+  // the INSERT, so the function no longer depends on the default at all.
   const codeLen = Number(scalar(
     `select length(coalesce(invite_code, '')) from public.households limit 1`));
-  check("invite code is still the WEAK 8-char default, not create_household's 12",
-    codeLen === 8,
-    `length=${codeLen} -- if this is 12 the defect is fixed; update this test`);
+  check("the invite code is 32 hex chars (128 bits), not the old 8",
+    codeLen === 32,
+    `length=${codeLen}`);
   check("an expense in the importer's exact shape inserts",
     scalar(`select count(*) from public.expenses`) === "1");
   check("its calendar day is the one the importer computed, not the UTC date",
@@ -335,6 +323,150 @@ console.log("\n-- a household can actually be used end to end --");
     before === 2 && scalar(`select count(*) from public.expenses`) === "1",
     `before=${before}`);
   check("and to its budgets", scalar(`select count(*) from public.budgets`) === "1");
+}
+
+console.log("\n-- invite codes are cryptographically strong --");
+{
+  // Regression cover for 20261208130000. The defect was not that the
+  // generator was weak -- it was that the STRONG generator never ran, because
+  // create_household()'s `where invite_code is null or btrim(...) = ''` can
+  // never match a NOT NULL column that has a default. So these assert the
+  // observable outcome, not the presence of a function call.
+  const U = (n) => `aaaaaaaa-0000-0000-0000-00000000000${n}`;
+  const mk = (uid, name) => psql(["-q", "-c", `
+    insert into auth.users (id, email) values ('${uid}', 'u${uid}@example.test');
+    insert into public.profiles (id, display_name) values ('${uid}', 'U');
+    set request.jwt.claim.sub = '${uid}';
+    select public.create_household('${name}');
+  `]);
+
+  mk(U(1), "House One");
+  mk(U(2), "House Two");
+
+  // Every household in the replay, not just the two created here: an earlier
+  // section creates one too, and all of them must be strong.
+  const codes = psql(["-tAc",
+    `select invite_code from public.households order by created_at`])
+    .trim().split("\n").filter(Boolean);
+
+  check(`every household has a 32-hex-character code (${codes.length} households)`,
+    codes.length >= 3 && codes.every((c) => c.length === 32),
+    `lengths: ${codes.map((c) => c.length).join(",")}`);
+  check("codes are lowercase hex, nothing else",
+    codes.every((c) => /^[0-9a-f]{32}$/.test(c)));
+  check("every code is distinct",
+    new Set(codes.map((c) => c.toLowerCase())).size === codes.length,
+    `${codes.length} codes, ${new Set(codes).size} distinct`);
+  // The old default was substr(md5(random()::text),1,8). If it ever comes
+  // back, a code will be 8 characters again.
+  check("no code is the old 8-character default",
+    !codes.some((c) => c.length === 8));
+
+  check("generate_invite_code() is not callable by the browser roles",
+    scalar(`select count(*) from information_schema.role_routine_grants
+            where routine_name = 'generate_invite_code'
+              and grantee in ('anon', 'authenticated')`) === "0");
+  check("the column default now calls the strong generator",
+    /generate_invite_code/.test(scalar(
+      `select coalesce(column_default,'') from information_schema.columns
+        where table_name='households' and column_name='invite_code'`)));
+  check("invite_code is still NOT NULL",
+    scalar(`select is_nullable from information_schema.columns
+            where table_name='households' and column_name='invite_code'`) === "NO");
+}
+
+console.log("\n-- joining a household --");
+{
+  const U = (n) => `bbbbbbbb-0000-0000-0000-00000000000${n}`;
+  const addUser = (uid) => psql(["-q", "-c", `
+    insert into auth.users (id, email) values ('${uid}', 'j${uid}@example.test');
+    insert into public.profiles (id, display_name) values ('${uid}', 'J');
+  `]);
+  /** Calls join_household as `uid`; returns null on success or the SQLSTATE message. */
+  const join = (uid, code) => {
+    try {
+      psql(["-q", "-c",
+        `set request.jwt.claim.sub = '${uid}'; select public.join_household('${code}');`]);
+      return null;
+    } catch (e) {
+      const m = String(e.stderr || e.message).match(/ERROR:\s*(\S+)/);
+      return m ? m[1] : "failed";
+    }
+  };
+
+  const owner = "cccccccc-0000-0000-0000-000000000001";
+  psql(["-q", "-c", `
+    insert into auth.users (id, email) values ('${owner}', 'owner@example.test');
+    insert into public.profiles (id, display_name) values ('${owner}', 'Owner');
+    set request.jwt.claim.sub = '${owner}';
+    select public.create_household('Joinable');
+  `]);
+  const code = scalar(`select h.invite_code from public.households h
+    join public.profiles p on p.household_id = h.id where p.id = '${owner}'`);
+
+  addUser(U(1)); addUser(U(2));
+
+  check("a wrong code is refused", join(U(1), "f".repeat(32)) === "invalid_code");
+  check("a too-short code is refused", join(U(1), "abc") === "invalid_code");
+  check("the real code is accepted", join(U(1), code) === null);
+  check("the joiner lands in slot 1, not slot 0",
+    scalar(`select slot::text from public.profiles where id='${U(1)}'`) === "1");
+  check("joining twice is refused", join(U(1), code) === "already_in_household");
+  // Two slots only: expenses attribute payment to slot 0 or 1.
+  check("a third member is refused as household_full",
+    join(U(2), code) === "household_full");
+  check("the refused third member is still in no household",
+    scalar(`select coalesce(household_id::text,'none') from public.profiles
+            where id='${U(2)}'`) === "none");
+
+  // The code is matched case-insensitively, so an uppercase paste must work.
+  const owner2 = "cccccccc-0000-0000-0000-000000000002";
+  const joiner2 = "cccccccc-0000-0000-0000-000000000003";
+  psql(["-q", "-c", `
+    insert into auth.users (id, email) values
+      ('${owner2}', 'o2@example.test'), ('${joiner2}', 'j2@example.test');
+    insert into public.profiles (id, display_name) values
+      ('${owner2}', 'O2'), ('${joiner2}', 'J2');
+    set request.jwt.claim.sub = '${owner2}';
+    select public.create_household('Case Test');
+  `]);
+  const code2 = scalar(`select h.invite_code from public.households h
+    join public.profiles p on p.household_id = h.id where p.id = '${owner2}'`);
+  check("an uppercased code still joins",
+    join(joiner2, code2.toUpperCase()) === null);
+}
+
+console.log("\n-- every select() in app.js names columns that exist --");
+{
+  // The regression test for the budgets.id defect, generalised. PostgREST
+  // rejects the ENTIRE request when select= names an unknown column, so a
+  // single wrong name silently breaks a whole feature -- here, removing a
+  // custom category. Checking the real schema catches the class, not just the
+  // one instance.
+  const app = fs.readFileSync(path.join(REPO, "app.js"), "utf8");
+  const calls = [...app.matchAll(/from\("([a-z_]+)"\)\s*\.select\("([^"]*)"/g)];
+
+  check(`found select() calls to validate (${calls.length})`, calls.length >= 12);
+
+  let checked = 0, bad = [];
+  for (const [, table, cols] of calls) {
+    if (cols.trim() === "*" || cols.includes("(")) continue; // star / embedded
+    for (const raw of cols.split(",")) {
+      const colName = raw.trim();
+      if (!colName || colName === "*") continue;
+      checked++;
+      const exists = scalar(`select count(*) from information_schema.columns
+        where table_schema='public' and table_name='${table}'
+          and column_name='${colName}'`) === "1";
+      if (!exists) bad.push(`${table}.${colName}`);
+    }
+  }
+  check(`all ${checked} named columns exist in the real schema`,
+    bad.length === 0, bad.join(", "));
+  // Pin the specific defect so its fix cannot be reverted unnoticed.
+  check("app.js no longer selects budgets.id",
+    !/from\("budgets"\)\s*\.select\("id"/.test(app),
+    "budgets has no id column; its PK is (household_id, category)");
 }
 
 try { admin(`drop database if exists ${DB}`); } catch { /* best effort */ }

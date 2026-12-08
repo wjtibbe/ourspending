@@ -2890,10 +2890,18 @@ function CategorySettings({
   // "Remove" never risks history: a category that was ever booked against is
   // archived instead of deleted, so old expenses keep resolving their label.
   const removeCategory = cat => run(async () => {
+    // budgets has NO id column -- its primary key is composite
+    // (household_id, category). PostgREST rejects the WHOLE request when
+    // select= names a column that does not exist, so `select("id")` here made
+    // bud.error truthy and this function threw every time, leaving custom
+    // categories unremovable. Counting over a column that is actually there
+    // fixes it; household_id is in the composite key, so it cannot go away
+    // without a deliberate schema change. tests/migration-replay.test.js now
+    // checks every select() in this file against the real schema.
     const [exp, bud] = await Promise.all([db.from("expenses").select("id", {
       count: "exact",
       head: true
-    }).eq("household_id", hhId).eq("category", cat.id), db.from("budgets").select("id", {
+    }).eq("household_id", hhId).eq("category", cat.id), db.from("budgets").select("household_id", {
       count: "exact",
       head: true
     }).eq("household_id", hhId).eq("category", cat.id)]);
