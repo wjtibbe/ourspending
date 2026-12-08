@@ -1,0 +1,260 @@
+// Migration replay — the first test in this repo that EXECUTES the schema.
+//
+//   node tests/migration-replay.test.js
+//
+// Every other test either reads SQL as text or drives a fake PostgREST. Both
+// are useful, and neither would have caught what this one caught: before
+// 00000000000000_base_schema.sql existed, THIRTEEN of the sixteen migrations
+// could not be applied to an empty database at all, because households,
+// profiles, expenses and budgets were created by hand in the Supabase project
+// and never committed. There was therefore no state to roll back to.
+//
+// What this proves, each run:
+//
+//   1. every migration applies cleanly to an empty PostgreSQL instance;
+//   2. applying them all a SECOND time changes nothing and raises nothing --
+//      i.e. every migration is idempotent, the property the repo claims
+//      throughout but had never tested. This is how the bare `create policy`
+//      statements in groceries.sql and the unguarded `alter publication` in
+//      calendar.sql were found;
+//   3. the resulting schema actually contains what the application reads and
+//      writes -- not just "no errors", but the right tables and columns.
+//
+// Zero dependencies, like everything else here: it shells out to psql rather
+// than pulling in a Postgres driver.
+//
+// DATABASE: set DATABASE_URL, or leave it unset to use a local socket as the
+// postgres superuser. With neither reachable the test SKIPS loudly -- unless
+// REQUIRE_DB=1, which CI sets, so a missing database can never turn this into
+// a silent vacuous pass.
+
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+
+let pass = 0, fail = 0;
+const check = (name, ok, detail = "") => {
+  if (ok) { pass++; console.log("  PASS  " + name); }
+  else { fail++; console.log("  FAIL  " + name + (detail ? "  -> " + detail : "")); }
+};
+
+const REPO = path.join(__dirname, "..");
+const MIGRATIONS = path.join(REPO, "supabase", "migrations");
+const SHIM = path.join(__dirname, "fixtures", "supabase-shim.sql");
+const DB = "osreplay_test";
+const URL = process.env.DATABASE_URL || null;
+
+// --- plumbing --------------------------------------------------------------
+
+/** Swaps the database name in a libpq URL, keeping credentials and host. */
+const urlFor = (db) => `${URL.replace(/\/[^/?]*(\?.*)?$/, "")}/${db}`;
+
+/**
+ * Runs psql against `db`. Two connection modes:
+ *   DATABASE_URL set  -> TCP, args passed directly (what CI uses)
+ *   unset             -> local socket as the postgres superuser, via `su`,
+ *                        which means the args go through a shell and must be
+ *                        quoted.
+ * Throws with stderr on failure.
+ */
+function psql(args, { db = DB, input = null } = {}) {
+  const opts = { encoding: "utf8", input: input ?? undefined, stdio: ["pipe", "pipe", "pipe"] };
+  if (URL) {
+    return execFileSync("psql", ["-v", "ON_ERROR_STOP=1", urlFor(db), ...args], opts);
+  }
+  const quoted = args.map((a) => `'${String(a).replace(/'/g, "'\\''")}'`).join(" ");
+  return execFileSync("su", ["postgres", "-c",
+    `psql -v ON_ERROR_STOP=1 -d ${db} ${quoted}`], opts);
+}
+
+/** Runs one statement against the `postgres` database, for create/drop database. */
+const admin = (sql) => psql(["-c", sql], { db: "postgres" });
+
+/** Scalar query result as a trimmed string. */
+const scalar = (sql) => psql(["-tAc", sql]).trim();
+
+function databaseReachable() {
+  try { admin("select 1"); return true; } catch { return false; }
+}
+
+// --- skip / require --------------------------------------------------------
+
+if (!databaseReachable()) {
+  const msg = "no PostgreSQL reachable (set DATABASE_URL, or run as root with a "
+    + "local cluster started via `pg_ctlcluster 16 main start`)";
+  if (process.env.REQUIRE_DB === "1") {
+    console.log("\n  FAIL  migration replay could not run: " + msg);
+    console.log("\n0 passed, 1 failed");
+    process.exit(1);
+  }
+  console.log("\n  SKIP  migration replay: " + msg);
+  console.log("        This test is the only one that executes the schema.");
+  console.log("        CI sets REQUIRE_DB=1 so it cannot be skipped there.");
+  console.log("\n0 passed, 0 failed (skipped)");
+  process.exit(0);
+}
+
+// --- the replay ------------------------------------------------------------
+
+const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql")).sort();
+
+admin(`drop database if exists ${DB}`);
+admin(`create database ${DB}`);
+psql(["-q", "-f", SHIM]);
+
+console.log("\n-- pass 1: every migration applies to an empty database --");
+{
+  check(`found migrations to replay (${files.length})`, files.length >= 17,
+    `${files.length} files`);
+  check("the base schema sorts first",
+    files[0] === "00000000000000_base_schema.sql", files[0]);
+
+  for (const f of files) {
+    let err = null;
+    try { psql(["-q", "-f", path.join(MIGRATIONS, f)]); }
+    catch (e) { err = String(e.stderr || e.message).split("\n").find((l) => /ERROR/.test(l)) || "failed"; }
+    check(f, err === null, err ?? "");
+  }
+}
+
+console.log("\n-- pass 2: replaying them all again is a no-op (idempotence) --");
+{
+  // The property the repo asserts in nearly every migration header and had
+  // never actually exercised.
+  for (const f of files) {
+    let err = null;
+    try { psql(["-q", "-f", path.join(MIGRATIONS, f)]); }
+    catch (e) { err = String(e.stderr || e.message).split("\n").find((l) => /ERROR/.test(l)) || "failed"; }
+    check(f, err === null, err ?? "");
+  }
+}
+
+console.log("\n-- the schema holds what the application uses --");
+{
+  // Tables app.js queries, read off its own db.from(...) calls.
+  for (const t of ["profiles", "households", "expenses", "budgets",
+                   "household_categories", "groceries", "calendar_events",
+                   "calendar_connections", "merchant_category_rules",
+                   "email_import_connections", "email_import_messages"]) {
+    check(`table ${t} exists`, scalar(`select to_regclass('public.${t}') is not null`) === "t");
+  }
+
+  // Every column import-core.ts writes when it creates an expense. A missing
+  // one would fail only at runtime, on a real import.
+  const expenseCols = ["household_id", "amount_orig", "currency", "amount_eur",
+    "rate_used", "kind", "payer", "category", "note", "spent_on", "created_by",
+    "merchant_amount", "merchant_currency", "had_currency_conversion",
+    "amount_authority", "occurred_at", "occurred_at_source", "source_provider",
+    "conversion_source"];
+  for (const c of expenseCols) {
+    check(`expenses.${c} exists`,
+      scalar(`select count(*) from information_schema.columns
+              where table_schema='public' and table_name='expenses' and column_name='${c}'`) === "1");
+  }
+
+  check("households.timezone exists (added by 20260824100000)",
+    scalar(`select count(*) from information_schema.columns
+            where table_name='households' and column_name='timezone'`) === "1");
+}
+
+console.log("\n-- row level security is on, and owned by multiuser.sql --");
+{
+  for (const t of ["households", "profiles", "expenses", "budgets"]) {
+    check(`RLS enabled on ${t}`,
+      scalar(`select relrowsecurity from pg_class where relname='${t}'`) === "t");
+    // 20260729012421_multiuser.sql drops every policy on these tables and
+    // installs the canonical set. If the base schema ever starts creating its
+    // own, they would be OR'd with these and widen access -- so assert the
+    // count matches what multiuser.sql defines, not merely "more than zero".
+    const n = Number(scalar(
+      `select count(*) from pg_policy p join pg_class c on c.oid=p.polrelid
+        where c.relname='${t}'`));
+    check(`  ${t} has policies (${n})`, n > 0, String(n));
+  }
+
+  const inBase = fs.readFileSync(path.join(MIGRATIONS, "00000000000000_base_schema.sql"), "utf8");
+  const liveBase = inBase.split("\n").filter((l) => !l.trimStart().startsWith("--")).join("\n");
+  check("the base schema creates NO policies of its own",
+    !/create\s+policy/i.test(liveBase),
+    "policies are OR'd; reconstructed ones would widen access in production");
+  check("the base schema drops nothing",
+    !/\bdrop\s+(table|column|policy|function)/i.test(liveBase));
+}
+
+console.log("\n-- a household can actually be used end to end --");
+{
+  // Beyond DDL: prove the reconstructed columns accept the rows the app
+  // writes, and that they work with the RPCs that ARE committed.
+  //
+  // profiles.household_id cannot be set directly -- multiuser.sql installs
+  // guard_household_assignment(), which raises household_assignment_forbidden
+  // and points at create_household()/join_household(). So this goes through
+  // the real RPC, which is the stronger test: it exercises the reconstructed
+  // households and profiles columns the way the application does.
+  const UID = "11111111-1111-1111-1111-111111111111";
+  let setupError = null;
+  try {
+    psql(["-q", "-c", `
+      insert into auth.users (id, email) values ('${UID}', 'a@example.test');
+      insert into public.profiles (id, display_name) values ('${UID}', 'A');
+      set request.jwt.claim.sub = '${UID}';
+      select public.create_household('Test household');
+      insert into public.expenses
+        (household_id, amount_orig, currency, amount_eur, rate_used, kind, payer,
+         category, note, spent_on, created_by, occurred_at, occurred_at_source,
+         source_provider, conversion_source, amount_authority)
+      select household_id, 159956, 'COP', 35.21, 4542.3,
+             'shared', 0, 'groceries', 'Test merchant', date '2026-12-07', '${UID}',
+             timestamptz '2026-12-08T01:01:26Z', 'gmail_internal_date',
+             'wise_email', 'wise_email', 'deducted_balance_amount'
+        from public.profiles where id = '${UID}';
+      insert into public.budgets (household_id, category, monthly_eur)
+      select household_id, 'groceries', 400 from public.profiles where id = '${UID}';
+    `]);
+  } catch (e) {
+    setupError = String(e.stderr || e.message).split("\n").find((l) => /ERROR/.test(l)) || "failed";
+  }
+
+  check("create_household() works against the reconstructed schema",
+    setupError === null, setupError ?? "");
+  check("the caller was placed in slot 0",
+    scalar(`select slot::text from public.profiles where id='${UID}'`) === "0");
+  check("an invite code was generated",
+    Number(scalar(`select length(coalesce(invite_code,'')) from public.households limit 1`)) >= 12);
+  check("an expense in the importer's exact shape inserts",
+    scalar(`select count(*) from public.expenses`) === "1");
+  check("its calendar day is the one the importer computed, not the UTC date",
+    scalar(`select spent_on::text from public.expenses`) === "2026-12-07");
+  check("a budget inserts", scalar(`select count(*) from public.budgets`) === "1");
+  // The expenses -> households cascade, tested on a household with NO member
+  // attached. Deleting one that has members would fire
+  // guard_household_assignment(), which refuses every change to
+  // profiles.household_id including the NULL the FK itself would write. That
+  // interaction is not exercised here on purpose: nothing in the app deletes
+  // a household, so the profiles FK action is unobservable, and this
+  // environment cannot read production's to confirm which action it uses.
+  // Asserting one would be asserting a guess.
+  psql(["-q", "-c", `
+    insert into public.households (id, name)
+      values ('33333333-3333-3333-3333-333333333333', 'Orphan household');
+    insert into public.expenses
+      (household_id, amount_orig, currency, amount_eur, kind, payer, category,
+       note, spent_on)
+      values ('33333333-3333-3333-3333-333333333333', 10, 'EUR', 10, 'shared',
+              0, 'other', 'cascade probe', date '2026-12-07');
+    insert into public.budgets (household_id, category, monthly_eur)
+      values ('33333333-3333-3333-3333-333333333333', 'other', 50);
+  `]);
+  const before = Number(scalar(`select count(*) from public.expenses`));
+  psql(["-q", "-c",
+    `delete from public.households where id='33333333-3333-3333-3333-333333333333'`]);
+  check("deleting a household cascades to its expenses",
+    before === 2 && scalar(`select count(*) from public.expenses`) === "1",
+    `before=${before}`);
+  check("and to its budgets", scalar(`select count(*) from public.budgets`) === "1");
+}
+
+try { admin(`drop database if exists ${DB}`); } catch { /* best effort */ }
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

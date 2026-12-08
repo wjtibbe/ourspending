@@ -41,6 +41,47 @@ confirm the repository variable `PRODUCTION_DEPLOY_ENABLED` is `true`. Prefer
 re-running that workflow over `db push` by hand, so `main` stays the source of
 truth.
 
+## Step 1b — verify the base schema against production (one time)
+
+`00000000000000_base_schema.sql` holds `households`, `profiles`, `expenses` and
+`budgets`, which were created by hand in the project years before this repo had
+migrations and were never committed. Its column list was **reconstructed from
+the code that reads and writes those tables**, not from a production dump —
+this is the one thing in the repo that has not been checked against reality.
+
+Until it is, the repo cannot be trusted as a rebuild target. Dump production's
+public schema and compare:
+
+```bash
+pg_dump --schema-only --schema=public \
+  "postgresql://postgres:<DB_PASSWORD>@db.cleeaaqyhmevacsfjawi.supabase.co:5432/postgres" \
+  > /tmp/prod-schema.sql
+```
+
+The connection string is in **Project Settings → Database → Connection string**.
+This is read-only; `--schema-only` fetches no rows.
+
+Then compare the four tables against the migration. Mismatches to look for, in
+order of importance:
+
+| Look for | Why it matters |
+|---|---|
+| A column in production that the migration lacks | A rebuilt database would silently lose it |
+| A different type or `not null` | An insert that works today could fail on a rebuild |
+| A different `on delete` action on `profiles.household_id` | The migration's choice is a documented guess |
+| Extra tables not in any migration | Same problem as the base schema, one level down |
+
+Correct the migration to match production, not the other way round. Then
+re-run `node tests/migration-replay.test.js` and confirm it still passes.
+
+**Do not apply this migration to production.** It is written to be inert if it
+runs — every statement is `if not exists`, it creates no policies and drops
+nothing — but the intended path is to mark it applied without running:
+
+```bash
+npx supabase migration repair --status applied 00000000000000
+```
+
 ## Step 2 — see what is already configured
 
 In the SQL editor:

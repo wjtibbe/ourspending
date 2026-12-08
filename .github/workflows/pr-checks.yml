@@ -18,6 +18,32 @@ jobs:
   tests:
     name: Node tests
     runs-on: ubuntu-latest
+
+    # tests/migration-replay.test.js applies every migration to a real,
+    # throwaway PostgreSQL instance. It is the only test that executes the
+    # schema rather than reading it as text, and REQUIRE_DB below makes a
+    # missing database a failure rather than a silent skip -- otherwise the
+    # one test that can catch a broken migration would quietly stop running.
+    # 16 matches the major version Supabase runs.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      REQUIRE_DB: '1'
+
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +52,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      # The replay test shells out to psql rather than adding a Postgres
+      # driver, so the repo keeps its zero-dependency, no-build-step property.
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
 
       - name: Run test suite
         run: |

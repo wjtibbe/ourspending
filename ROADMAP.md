@@ -443,3 +443,28 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | Phase | Status | Date | Tests | Notes |
 |---|---|---|---|---|
 | — | Roadmap written, awaiting approval | 2026-12-08 | 1236 passed, 0 failed (pre-existing suite) | No phase started |
+| 0 | Code complete; 2 owner actions outstanding | 2026-12-08 | **1323 passed, 0 failed** (+87 from migration replay) | See below |
+
+### Phase 0 detail
+
+Done:
+
+* `00000000000000_base_schema.sql` — `households`, `profiles`, `expenses`, `budgets`. Creates **no policies** and **no blanket grants** on `profiles`/`households`: `20260729012421_multiuser.sql` drops every policy on those tables and owns the access model, so reconstructed policies would be OR'd with the real ones in production and widen access to financial data on the strength of a guess.
+* `tests/fixtures/supabase-shim.sql` — the platform objects Supabase provides (roles, `auth` schema and `auth.uid()`, `extensions` + pgcrypto, the `supabase_realtime` publication). Test scaffolding; never applied to production.
+* `tests/migration-replay.test.js` — 87 assertions. Applies all 18 migrations to a throwaway PostgreSQL, applies them again to prove idempotence, checks the schema against what the app uses, and drives `create_household()` end to end. CI sets `REQUIRE_DB=1` so it cannot silently skip.
+* `.github/workflows/pr-checks.yml` — a `postgres:16` service plus `psql`.
+* `20260713231102_groceries.sql` — four bare `create policy` and an unguarded `alter publication` made idempotent.
+* `20260727214607_calendar.sql` — unguarded `alter publication` guarded.
+* `20261208120000_create_household_search_path.sql` — see below.
+
+Found by the replay, none of it previously visible:
+
+1. **13 of 16 migrations could not be applied to an empty database.** Only the three cron migrations survived, and only by no-opping without `pg_cron`.
+2. **Two migrations were not idempotent** — `groceries.sql` (bare `create policy`) and `calendar.sql` (unguarded `alter publication`). Both are repeatedly claimed idempotent in headers across this repo; nothing had ever tested it.
+3. **`create_household()` is latently broken.** It calls `gen_random_bytes(6)` unqualified under `set search_path = public, pg_temp`, but `gen_random_bytes` is pgcrypto-only and Supabase installs pgcrypto into `extensions`. `20260804002220_email_import.sql` documents this exact trap, having hit it later; `multiuser.sql` predates the lesson. Latent because nothing calls it again until a **second** household is created. Fixed by widening the path rather than hardcoding `extensions.`, which would break the opposite layout.
+4. **`guard_household_assignment()` blocks the `profiles.household_id` FK's own cascade.** Deleting a household that still has members raises `household_assignment_forbidden` whatever `on delete` action is set. Unobservable today — nothing in the app deletes a household — so it is documented, not "fixed".
+
+Outstanding, owner only:
+
+* **Verify the base schema against production** — `RUNBOOK.md` step 1b. Its columns were reconstructed from code, not from a dump. Until that diff is done the repo is not a trustworthy rebuild target, and Phase 0's acceptance criterion is not fully met.
+* **Merge PR #11**, and set the household timezone to `America/Bogota`.

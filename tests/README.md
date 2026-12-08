@@ -19,6 +19,7 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node tests/expense-display.test.js
     node tests/sync-health.test.js
     node tests/retention-jobs.test.js
+    node tests/migration-replay.test.js     # needs PostgreSQL — see below
 
 `categories.test.ts` covers the mapping layer: multilingual aliases, MCC codes,
 resolution priority, deactivated household categories, and the guarantee that
@@ -339,6 +340,23 @@ exact-match branches, because they never call the conversion function at all;
 a direct (unconverted) payment and a plain manual expense both behave exactly
 as they did before this module existed, with no secondary line when the
 currencies already match.
+
+`migration-replay.test.js` is the only test here that **executes** the schema
+instead of reading it. It applies every migration to a throwaway PostgreSQL
+database, applies them all a second time to prove idempotence, then asserts the
+resulting schema holds what the app uses and that a household works end to end
+through `create_household()`.
+
+It needs a database: set `DATABASE_URL`, or run as root with a local cluster
+(`pg_ctlcluster 16 main start`). With neither it SKIPS loudly — except when
+`REQUIRE_DB=1`, which CI sets, so the one test that can catch a broken
+migration can never become a silent vacuous pass.
+
+Writing it found four things nothing else could: thirteen of sixteen
+migrations could not be applied to an empty database at all (the base schema
+was never committed); `groceries.sql` and `calendar.sql` were not idempotent;
+and `create_household()` calls `gen_random_bytes` under a `search_path` that
+cannot resolve it.
 
 `retention-jobs.test.js` reads SQL rather than running it, the same way
 `transaction-time.test.ts` asserts the hourly cron contract — there is no
