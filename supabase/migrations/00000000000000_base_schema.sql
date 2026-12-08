@@ -44,50 +44,80 @@
 -- Nothing here drops, alters or rewrites an existing object.
 --
 -- ============================================================
---  PROVENANCE OF THE COLUMN LIST
+--  PROVENANCE: VERIFIED AGAINST PRODUCTION 2026-12-08
 -- ============================================================
--- Reconstructed from the code that reads and writes these tables, not from a
--- production dump (this environment cannot reach the project):
+-- This file was first reconstructed from the code that reads and writes these
+-- tables. It has since been CHECKED against the live project with
+-- supabase/inspect_schema.sql and corrected to match. Ten differences were
+-- found; the reconstruction had been wrong about all of them:
 --
---   expenses    import-core.ts:405-433 (the importer's row) and app.js:888-945
---               (the expense form), minus the eight columns later migrations
---               add: merchant_amount, merchant_currency,
---               had_currency_conversion, amount_authority, source_provider,
---               conversion_source (20260804202613), occurred_at,
---               occurred_at_source (20260824100000)
---   households  app.js:971-985 (saveRates, saveSource) and
---               create_household()/join_household() in 20260729012421
---   profiles    app.js:480-482, app.js:764, and the slot model in 20260729012421
---   budgets     app.js:764, 960-966
+--   budgets     had no `id` and no `created_at` at all, and its primary key
+--               is composite (household_id, category), not (id)
+--   expenses    rate_used, kind, payer and category are all NOT NULL;
+--               payer is integer, not smallint; note defaults to ''; and
+--               there are three CHECK constraints the reconstruction lacked
+--               (currency, kind, payer)
+--   expenses    created_by has NO on-delete action, not SET NULL
+--   households  name, invite_code, usd_per_eur, cop_per_eur and rate_source
+--               are all NOT NULL with defaults, several of them Dutch
+--   profiles    display_name is NOT NULL default 'Ik'; slot is integer with
+--               a CHECK; both were nullable and untyped-checked here
 --
--- Columns added by later migrations are deliberately NOT repeated here; those
+-- The one guess that was right: profiles.household_id really is ON DELETE SET
+-- NULL.
+--
+-- Columns added by later migrations are deliberately NOT repeated here --
+-- merchant_amount, merchant_currency, had_currency_conversion,
+-- amount_authority, source_provider, conversion_source (20260804202613),
+-- occurred_at, occurred_at_source (20260824100000), households.timezone
+-- (20260824100000), households.shared_color and profiles.color
+-- (20260728035836), profiles.preferred_currency (20260729012421). Those
 -- migrations still own them.
 --
--- VERIFY THIS against production before trusting it as a rebuild target:
---   pg_dump --schema-only --schema=public <PRODUCTION_URL> > prod.sql
--- then diff against a replay of this repo. RUNBOOK.md has the procedure.
+-- KNOWN COSMETIC DIFFERENCE: in production profiles.preferred_currency sits
+-- before profiles.color; a replay of this repo produces the reverse, because
+-- the two were applied by hand in the other order. Ordinal position affects
+-- nothing -- both SQL and PostgREST address columns by name -- so it is
+-- recorded rather than chased.
+--
+-- To re-verify after any change here, run supabase/inspect_schema.sql in the
+-- SQL Editor and diff it against a replay. RUNBOOK.md step 1b has the
+-- procedure.
 
 -- ------------------------------------------------------------------
 -- 1. Households
 -- ------------------------------------------------------------------
+-- The defaults are Dutch and the rate defaults are stale placeholders; both
+-- are reproduced exactly as production has them. This file documents what IS,
+-- not what would be chosen today.
+--
+-- SECURITY NOTE on the invite_code default -- see the findings in ROADMAP.md.
+-- substr(md5(random()::text), 1, 8) is 8 hex characters, 32 bits, from
+-- random(), which is not a cryptographic generator. create_household() was
+-- written to replace it with encode(gen_random_bytes(6), 'hex'), but only
+-- `where invite_code is null or btrim(invite_code) = ''` -- and because this
+-- default is NOT NULL, that condition is never true, so the strong value is
+-- never written. The invite code is the only thing standing between a
+-- stranger and a household's complete financial history. Reproduced here
+-- as-is; changing it is a deliberate fix, not a schema-capture decision.
 create table if not exists public.households (
   id uuid primary key default gen_random_uuid(),
-  name text not null default 'Our household',
-  invite_code text unique,
-  usd_per_eur numeric,
-  cop_per_eur numeric,
+  name text not null default 'Ons huishouden',
+  invite_code text not null unique default substr(md5(random()::text), 1, 8),
+  usd_per_eur numeric not null default 1.08,
+  cop_per_eur numeric not null default 4600,
   rates_updated_at timestamptz,
-  rate_source text,
+  rate_source text not null default 'wise.com',
   created_at timestamptz not null default now()
 );
 
 alter table public.households
-  add column if not exists name text not null default 'Our household',
-  add column if not exists invite_code text,
-  add column if not exists usd_per_eur numeric,
-  add column if not exists cop_per_eur numeric,
+  add column if not exists name text not null default 'Ons huishouden',
+  add column if not exists invite_code text not null default substr(md5(random()::text), 1, 8),
+  add column if not exists usd_per_eur numeric not null default 1.08,
+  add column if not exists cop_per_eur numeric not null default 4600,
   add column if not exists rates_updated_at timestamptz,
-  add column if not exists rate_source text,
+  add column if not exists rate_source text not null default 'wise.com',
   add column if not exists created_at timestamptz not null default now();
 
 -- ------------------------------------------------------------------
@@ -108,15 +138,16 @@ alter table public.households
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   household_id uuid references public.households(id) on delete set null,
-  display_name text,
-  slot smallint,
-  created_at timestamptz not null default now()
+  display_name text not null default 'Ik',
+  slot integer,
+  created_at timestamptz not null default now(),
+  constraint profiles_slot_check check (slot = any (array[0, 1]))
 );
 
 alter table public.profiles
   add column if not exists household_id uuid references public.households(id) on delete set null,
-  add column if not exists display_name text,
-  add column if not exists slot smallint,
+  add column if not exists display_name text not null default 'Ik',
+  add column if not exists slot integer,
   add column if not exists created_at timestamptz not null default now();
 
 create index if not exists profiles_household_idx on public.profiles (household_id);
@@ -127,20 +158,32 @@ create index if not exists profiles_household_idx on public.profiles (household_
 -- amount_orig/currency is what was actually spent; amount_eur/rate_used is the
 -- app's EUR view of it, computed once at write time so a later rate change
 -- never silently re-prices history.
+-- Note created_by: production declares NO on-delete action, so it is RESTRICT
+-- in effect. Deleting an auth user who has ever created an expense fails
+-- rather than orphaning the row. Reproduced exactly; the reconstruction had
+-- guessed ON DELETE SET NULL, which was wrong.
+--
+-- The three CHECK constraints below are production's and were missing from
+-- the reconstruction. expenses_currency_check is the third place the
+-- EUR/USD/COP limit is encoded (with app.js:137 and import-core.ts:78) and
+-- will need widening in Phase 1's currency registry.
 create table if not exists public.expenses (
   id uuid primary key default gen_random_uuid(),
   household_id uuid not null references public.households(id) on delete cascade,
   amount_orig numeric not null,
   currency text not null,
   amount_eur numeric not null,
-  rate_used numeric,
-  kind text not null default 'shared',
-  payer smallint,
-  category text,
-  note text,
+  rate_used numeric not null,
+  kind text not null,
+  payer integer not null,
+  category text not null,
+  note text default '',
   spent_on date not null,
-  created_by uuid references auth.users(id) on delete set null,
-  created_at timestamptz not null default now()
+  created_by uuid references auth.users(id),
+  created_at timestamptz not null default now(),
+  constraint expenses_currency_check check (currency = any (array['EUR', 'USD', 'COP'])),
+  constraint expenses_kind_check     check (kind = any (array['shared', 'p0', 'p1'])),
+  constraint expenses_payer_check    check (payer = any (array[0, 1]))
 );
 
 alter table public.expenses
@@ -149,12 +192,12 @@ alter table public.expenses
   add column if not exists currency text,
   add column if not exists amount_eur numeric,
   add column if not exists rate_used numeric,
-  add column if not exists kind text not null default 'shared',
-  add column if not exists payer smallint,
+  add column if not exists kind text,
+  add column if not exists payer integer,
   add column if not exists category text,
-  add column if not exists note text,
+  add column if not exists note text default '',
   add column if not exists spent_on date,
-  add column if not exists created_by uuid references auth.users(id) on delete set null,
+  add column if not exists created_by uuid references auth.users(id),
   add column if not exists created_at timestamptz not null default now();
 
 create index if not exists expenses_household_idx on public.expenses (household_id);
@@ -163,21 +206,33 @@ create index if not exists expenses_spent_on_idx on public.expenses (household_i
 -- ------------------------------------------------------------------
 -- 4. Budgets — one monthly EUR target per category per household
 -- ------------------------------------------------------------------
+-- THREE columns, and a COMPOSITE primary key. Production has no `id` and no
+-- `created_at` here; the reconstruction invented both. That matters beyond
+-- tidiness: app.js:2896 runs
+--
+--     db.from("budgets").select("id", { count: "exact", head: true })
+--
+-- in removeCategory(), and PostgREST rejects an entire request whose select=
+-- names a column that does not exist. See ROADMAP.md -- that path is broken
+-- in production today.
+--
+-- The composite key also means a household has at most one budget row per
+-- category, enforced by the database rather than by app.js's
+-- delete-then-insert in saveBudgets().
 create table if not exists public.budgets (
-  id uuid primary key default gen_random_uuid(),
   household_id uuid not null references public.households(id) on delete cascade,
   category text not null,
-  monthly_eur numeric not null default 0,
-  created_at timestamptz not null default now()
+  monthly_eur numeric not null,
+  constraint budgets_pkey primary key (household_id, category)
 );
 
 alter table public.budgets
   add column if not exists household_id uuid references public.households(id) on delete cascade,
   add column if not exists category text,
-  add column if not exists monthly_eur numeric not null default 0,
-  add column if not exists created_at timestamptz not null default now();
+  add column if not exists monthly_eur numeric;
 
-create index if not exists budgets_household_idx on public.budgets (household_id);
+-- No separate household index: the composite primary key already leads with
+-- household_id, so it serves household-scoped lookups.
 
 -- ------------------------------------------------------------------
 -- 5. Row level security

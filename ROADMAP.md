@@ -464,7 +464,62 @@ Found by the replay, none of it previously visible:
 3. **`create_household()` is latently broken.** It calls `gen_random_bytes(6)` unqualified under `set search_path = public, pg_temp`, but `gen_random_bytes` is pgcrypto-only and Supabase installs pgcrypto into `extensions`. `20260804002220_email_import.sql` documents this exact trap, having hit it later; `multiuser.sql` predates the lesson. Latent because nothing calls it again until a **second** household is created. Fixed by widening the path rather than hardcoding `extensions.`, which would break the opposite layout.
 4. **`guard_household_assignment()` blocks the `profiles.household_id` FK's own cascade.** Deleting a household that still has members raises `household_assignment_forbidden` whatever `on delete` action is set. Unobservable today — nothing in the app deletes a household — so it is documented, not "fixed".
 
+**Production verification — done 2026-12-08.** The base schema was compared
+against the live project with `supabase/inspect_schema.sql`. The
+reconstruction was wrong in ten places and has been corrected; the repo now
+produces a schema **identical to production** in all 41 columns (types,
+nullability, defaults), every constraint, and all 19 tables. The only
+remaining difference is the ordinal position of `profiles.color` versus
+`preferred_currency`, which affects nothing. 22 assertions now pin these
+facts so they cannot drift unnoticed.
+
+What the reconstruction got wrong:
+
+| | Reconstruction | Production |
+|---|---|---|
+| `budgets` | `id` + `created_at`, PK on `id` | **neither column**, PK is `(household_id, category)` |
+| `expenses.rate_used/kind/payer/category` | nullable | all NOT NULL |
+| `expenses.payer` | `smallint` | `integer` |
+| `expenses.note` | no default | `DEFAULT ''` |
+| `expenses.created_by` | `ON DELETE SET NULL` | **no action** (RESTRICT in effect) |
+| `expenses` CHECKs | none | currency, kind and payer all checked |
+| `households` name/invite_code/rates/source | nullable | NOT NULL with defaults |
+| `profiles.display_name` | nullable | NOT NULL `DEFAULT 'Ik'` |
+| `profiles.slot` | `smallint`, no check | `integer` with a 0/1 check |
+
+One guess was right: `profiles.household_id` really is `ON DELETE SET NULL`.
+
+#### Two defects the verification exposed
+
+**A. Household invite codes are weak, and the code meant to fix that never
+runs.** `households.invite_code` defaults to
+`substr(md5(random()::text), 1, 8)` — 8 hex characters, 32 bits, from
+`random()`, which is not a cryptographic generator. `create_household()` was
+written to replace it with `encode(gen_random_bytes(6), 'hex')`, but only
+`where invite_code is null or btrim(invite_code) = ''`. Because the default is
+NOT NULL, that condition is never true and the strong value is never written.
+The migration's own comment — *"Works whether or not the column has a
+default"* — is exactly backwards.
+
+The invite code is the only thing between a stranger and a household's
+complete financial history.
+
+This also explains why the Phase 0 `gen_random_bytes` search_path bug was
+invisible in production: that call is never reached, so its absence never
+raised. **The two defects were hiding each other.**
+
+**B. Removing a custom category is broken.** `app.js:2896` runs
+`db.from("budgets").select("id", { count: "exact", head: true })` inside
+`removeCategory()`, but production `budgets` has no `id` column. PostgREST
+rejects an entire request whose `select=` names a column that does not exist,
+so `bud.error` is set and the function throws. Found by the schema diff;
+confirmed by reading the call site, not by executing it against PostgREST.
+
+Neither is fixed — both are behaviour changes needing a decision, not schema
+capture.
+
 Outstanding, owner only:
 
-* **Verify the base schema against production** — `RUNBOOK.md` step 1b. Its columns were reconstructed from code, not from a dump. Until that diff is done the repo is not a trustworthy rebuild target, and Phase 0's acceptance criterion is not fully met.
+* **Decide on defects A and B above.**
 * **Merge PR #11**, and set the household timezone to `America/Bogota`.
+* Open question #3: the retired Wise API code.

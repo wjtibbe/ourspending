@@ -157,6 +157,68 @@ console.log("\n-- the schema holds what the application uses --");
             where table_name='households' and column_name='timezone'`) === "1");
 }
 
+console.log("\n-- the base schema matches production, verified 2026-12-08 --");
+{
+  // Every assertion below is a fact read off the live project with
+  // supabase/inspect_schema.sql. The first reconstruction of this schema got
+  // all of them wrong, so they are pinned here: a future change that drifts
+  // from production fails loudly instead of silently producing a database
+  // that only resembles the real one.
+  const def = (table, con) => scalar(
+    `select pg_get_constraintdef(c.oid) from pg_constraint c
+      join pg_class r on r.oid=c.conrelid where r.relname='${table}' and c.conname='${con}'`);
+  const col = (table, c, field) => scalar(
+    `select ${field} from information_schema.columns
+      where table_schema='public' and table_name='${table}' and column_name='${c}'`);
+
+  check("budgets has a COMPOSITE primary key, not an id",
+    def("budgets", "budgets_pkey") === "PRIMARY KEY (household_id, category)",
+    def("budgets", "budgets_pkey"));
+  check("budgets has no id column",
+    col("budgets", "id", "count(*)") === "" || scalar(
+      `select count(*) from information_schema.columns
+        where table_name='budgets' and column_name='id'`) === "0");
+  check("budgets has no created_at column", scalar(
+    `select count(*) from information_schema.columns
+      where table_name='budgets' and column_name='created_at'`) === "0");
+
+  check("expenses.payer is integer, not smallint",
+    col("expenses", "payer", "data_type") === "integer");
+  for (const c of ["rate_used", "kind", "payer", "category"]) {
+    check(`expenses.${c} is NOT NULL`, col("expenses", c, "is_nullable") === "NO");
+  }
+  check("expenses.note defaults to an empty string",
+    (col("expenses", "note", "column_default") || "").startsWith("''"),
+    col("expenses", "note", "column_default"));
+  check("expenses.created_by has NO on-delete action (RESTRICT in effect)",
+    def("expenses", "expenses_created_by_fkey")
+      === "FOREIGN KEY (created_by) REFERENCES auth.users(id)",
+    def("expenses", "expenses_created_by_fkey"));
+  check("expenses.currency is checked against EUR/USD/COP",
+    /EUR.*USD.*COP/.test(def("expenses", "expenses_currency_check")));
+  check("expenses.kind is checked against shared/p0/p1",
+    /shared.*p0.*p1/.test(def("expenses", "expenses_kind_check")));
+  check("expenses.payer is checked against 0/1",
+    /0, 1/.test(def("expenses", "expenses_payer_check")),
+    def("expenses", "expenses_payer_check"));
+
+  check("profiles.slot is integer with a 0/1 check",
+    col("profiles", "slot", "data_type") === "integer"
+    && /0, 1/.test(def("profiles", "profiles_slot_check")));
+  check("profiles.display_name is NOT NULL",
+    col("profiles", "display_name", "is_nullable") === "NO");
+  check("profiles.household_id is ON DELETE SET NULL",
+    /ON DELETE SET NULL/.test(def("profiles", "profiles_household_id_fkey")));
+
+  for (const c of ["name", "invite_code", "usd_per_eur", "cop_per_eur", "rate_source"]) {
+    check(`households.${c} is NOT NULL with a default`,
+      col("households", c, "is_nullable") === "NO"
+      && (col("households", c, "column_default") || "") !== "");
+  }
+  check("households.invite_code is unique",
+    /UNIQUE \(invite_code\)/.test(def("households", "households_invite_code_key")));
+}
+
 console.log("\n-- row level security is on, and owned by multiuser.sql --");
 {
   for (const t of ["households", "profiles", "expenses", "budgets"]) {
@@ -219,8 +281,29 @@ console.log("\n-- a household can actually be used end to end --");
     setupError === null, setupError ?? "");
   check("the caller was placed in slot 0",
     scalar(`select slot::text from public.profiles where id='${UID}'`) === "0");
-  check("an invite code was generated",
-    Number(scalar(`select length(coalesce(invite_code,'')) from public.households limit 1`)) >= 12);
+  // KNOWN DEFECT, asserted so it cannot change unnoticed.
+  //
+  // create_household() means to mint a strong code:
+  //     set invite_code = encode(gen_random_bytes(6), 'hex')   -- 12 hex, 48 bits
+  //   where id = v_id and (invite_code is null or btrim(invite_code) = '')
+  //
+  // but households.invite_code is NOT NULL with
+  // `default substr(md5(random()::text), 1, 8)`, so by the time that UPDATE
+  // runs the column is already populated and the WHERE never matches. The
+  // household keeps an 8-character, 32-bit code from random(), which is not a
+  // cryptographic generator -- and the invite code is the only thing between
+  // a stranger and a household's complete financial history.
+  //
+  // It also explains why 20261208120000's search_path bug was invisible in
+  // production: gen_random_bytes is never reached, so its absence never
+  // raised. The two defects hid each other.
+  //
+  // When this is fixed, this assertion SHOULD fail. Change it to expect 12.
+  const codeLen = Number(scalar(
+    `select length(coalesce(invite_code, '')) from public.households limit 1`));
+  check("invite code is still the WEAK 8-char default, not create_household's 12",
+    codeLen === 8,
+    `length=${codeLen} -- if this is 12 the defect is fixed; update this test`);
   check("an expense in the importer's exact shape inserts",
     scalar(`select count(*) from public.expenses`) === "1");
   check("its calendar day is the one the importer computed, not the UTC date",
@@ -238,9 +321,9 @@ console.log("\n-- a household can actually be used end to end --");
     insert into public.households (id, name)
       values ('33333333-3333-3333-3333-333333333333', 'Orphan household');
     insert into public.expenses
-      (household_id, amount_orig, currency, amount_eur, kind, payer, category,
-       note, spent_on)
-      values ('33333333-3333-3333-3333-333333333333', 10, 'EUR', 10, 'shared',
+      (household_id, amount_orig, currency, amount_eur, rate_used, kind, payer,
+       category, note, spent_on)
+      values ('33333333-3333-3333-3333-333333333333', 10, 'EUR', 10, 1, 'shared',
               0, 'other', 'cascade probe', date '2026-12-07');
     insert into public.budgets (household_id, category, monthly_eur)
       values ('33333333-3333-3333-3333-333333333333', 'other', 50);
