@@ -1,0 +1,445 @@
+# OurSpending — multi-source financial integration roadmap
+
+**Status: awaiting approval for Phase 0. Nothing in phases 0–7 has been started.**
+
+This file is the persistent plan. It exists so a future Claude Code session can
+pick up development without re-deriving context. Read it first, then
+`RUNBOOK.md` (production setup) and `MULTIBANK_PLAN.md` (the connector research
+behind the decisions here).
+
+**Working agreement:** one phase at a time. After each phase, run the tests,
+record the result in the Status Log at the bottom of this file, and wait for
+the owner's approval before starting the next.
+
+---
+
+## 1. Verified state of the repository
+
+Every claim below was checked against the code on 2026-12-08, not assumed.
+
+| Fact | Evidence |
+|---|---|
+| 16 migrations, newest `20261130120000_retention_jobs` | `supabase/migrations/` |
+| 16 test files, **1236 assertions, 0 failures** | full suite run |
+| **No base schema in the repo** | no migration creates `households`, `profiles`, `expenses` or `budgets`; `20260713231102_groceries.sql:6` references `public.households(id)` against a table defined nowhere in git |
+| No payment-method concept | no `payment_method`, `card_name` or `payment_source` anywhere in `app.js`, migrations or functions |
+| Currencies hard-limited to EUR/USD/COP in 4 places | `20260729012421_multiuser.sql:25`, `app.js:137`, `app.js:181,185`, `import-core.ts:78` |
+| Expense row shape written by the importer | `import-core.ts:405-433` — 20 columns incl. `amount_orig`, `currency`, `amount_eur`, `rate_used`, `occurred_at`, `occurred_at_source`, `source_provider` |
+| Four-layer dedupe, scoped per connection | `email_import_messages` partial unique indexes |
+| Fingerprint = `userScope\|merchant\|amount\|currency\|minute` | `parse-wise-email.ts:180-204` |
+| Revocable-token model already exists | `issue_email_import_alias()` — 20 bytes pgcrypto CSPRNG, hex, `SECURITY DEFINER`, `p_rotate` |
+| Webhook-without-JWT pattern already exists | `inbound-email/index.ts`, with trust rules documented in its header |
+| Frontend invokes only 4 functions | `scan-receipt`, `gmail-oauth-start`, `gmail-sync`, `gmail-disconnect` |
+| ~1,900 lines of retired Wise API code still present | `_shared/wise.ts` (422), `wise_transactions.sql` (511), `provider-connect` (284), `wise-sync` (159), 2 test files (380) |
+| `app.js` is 5,216 lines, single file | `wc -l` |
+| `20260713231102_groceries.sql` is not idempotent | four bare `create policy` statements |
+
+### The finding that reshapes Phase 0
+
+**The base schema is not in version control.** The tables every migration builds
+on — `households`, `profiles`, `expenses`, `budgets` — were created by hand in
+the Supabase project and never committed.
+
+This is not cosmetic. It means:
+
+* no phase below can be tested against a real PostgreSQL instance built from the repo;
+* **no phase has a real rollback story**, because there is no known-good state to rebuild;
+* a staging project cannot be created, so every change is tested only in production;
+* today's tests are all either structural (reading SQL as text) or driven against a fake PostgREST — correct as far as they go, but none has ever executed this schema.
+
+Adding seven phases of schema change on top of an unversioned foundation is the
+single largest risk in this plan. Phase 0 fixes it first.
+
+---
+
+## 2. Revised architecture
+
+### 2.1 The central idea: events and expenses are different things
+
+The requirements — multiple sources per account, no duplicates across sources,
+statements authoritative, Apple Pay provisional, history preserved — all resolve
+cleanly with one separation:
+
+```
+transaction_events     every raw observation, from every source, never edited
+        │  (many)
+        ▼  reconciliation
+expenses               the household's ledger — unchanged in shape, still editable
+        │  (one)
+```
+
+* An **event** is "source X told us about a payment". A Wise email, an Apple Pay
+  tap and a statement line describing the same purchase are **three events**.
+* An **expense** is the household's single record of that purchase.
+* The reconciliation engine links events to each other and to one expense.
+
+Why this rather than a redesign of `expenses`: it preserves every historical
+expense untouched, it needs no double-entry bookkeeping, and "prevent duplicates
+across all sources" becomes a property of one component instead of a rule
+duplicated in every importer.
+
+### 2.2 Confidence ladder
+
+Each event carries a confidence, and the highest-confidence event that matches an
+expense sets that expense's `verification`:
+
+| Confidence | Sources | Meaning |
+|---|---|---|
+| `settled` | bank/card statement import | Booked by the institution. Authoritative. |
+| `notified` | Wise email, Amex alert | The institution said it happened, but not that it settled. |
+| `observed` | Apple Pay Shortcut | The device saw a tap. May never settle; may lack currency. |
+
+Rules: a higher-confidence event **upgrades and corrects** a matching expense
+rather than creating a second one. A lower-confidence event never downgrades
+one. An `observed` event with no match after a grace window is surfaced for
+review, never silently trusted.
+
+### 2.3 Matching
+
+Deterministic, in order, scoped to one household:
+
+1. Same `external_ref` → same transaction.
+2. Same `payment_method_id` + amount equal in the **original** currency + within a configurable window (default ±48h) → same transaction.
+3. Amount within tolerance (card pre-auth vs final settlement differ) + merchant string similarity above a threshold + same window → same transaction, flagged `matched_fuzzy` for review.
+4. Otherwise → a new transaction.
+
+No AI in the matching path. The same rule applied twice must give the same
+answer, or reconciliation is not reproducible.
+
+### 2.4 The fingerprint problem
+
+`fingerprint()` hashes merchant+amount+currency+minute. For email notifications
+this is a sound last resort. For Apple Pay it is wrong: two identical purchases
+in the same minute are a real scenario and the Shortcut supplies an authoritative
+event id, so layer 4 must be **disabled per source**, not widened. This is an
+explicit requirement ("repeated legitimate purchases … not incorrectly deleted as
+duplicates") and is handled in Phase 2.
+
+### 2.5 Currency
+
+Replace four hardcoded lists with one table-driven registry: supported codes,
+decimal places, rounding rule and rate-plausibility band in a `currencies` table,
+read by both the frontend and the import core. Adding KES then becomes one row
+plus a rate-source field, not a four-file change.
+
+---
+
+## 3. Phases
+
+Recommended models are a guide, not a rule: schema and reconciliation design
+reward the strongest model; pattern-following UI and mechanical migration work do
+not. Model names may change — read them as "strongest available" / "mid-tier".
+
+---
+
+### Phase 0 — Stabilization
+
+**Scope.** Put the foundation under version control and clear known defects
+before building on top.
+
+1. Capture the live base schema (`households`, `profiles`, `expenses`, `budgets`, and anything else not in git) into `supabase/migrations/00000000000000_base_schema.sql`, marked as already-applied so it never re-runs in production.
+2. Stand up a disposable PostgreSQL instance, replay all 17 migrations from empty, and fix what breaks.
+3. Make `20260713231102_groceries.sql` idempotent (`drop policy if exists` before each `create policy`).
+4. Merge PR #11 (retention jobs, backfill procedure).
+5. Set the household timezone to `America/Bogota` — currently NULL, which files roughly a third of transactions on the wrong calendar day.
+6. Decide the fate of the ~1,900 lines of retired Wise API code (code deletion is free; dropping the tables is a separate, explicit decision).
+
+**Dependencies.** None. Everything else depends on this.
+
+**Database changes.** One new migration containing existing DDL only; no
+production object is created, altered or dropped. The `groceries` policy fix is
+additive.
+
+**Files affected.** `supabase/migrations/00000000000000_base_schema.sql` (new),
+`20260713231102_groceries.sql`, `ROADMAP.md`.
+
+**Acceptance criteria.**
+* `supabase db push` against an empty database produces a schema byte-identical in structure to production (verified by dumping both and diffing).
+* All 17 migrations replay from empty twice in a row with no error.
+* Existing suite still 1236+ assertions, 0 failures.
+* `gmail_cron_health()` returns `ready: true` in production.
+
+**Required tests.** A new `tests/migration-replay.test.js` that replays every
+migration against a real throwaway Postgres and asserts: the replay is clean, a
+second replay is a no-op, and every table the app writes to exists afterwards.
+This is the first test in the repo that executes the schema.
+
+**Migration & rollback.** Nothing changes in production except the groceries
+policies and the PR #11 cron jobs. Rollback: `select cron.unschedule(...)` for
+the jobs; the base-schema migration is inert by construction.
+
+**Model.** Opus — the base-schema capture has to be exactly right, and getting it
+wrong poisons every later rollback.
+
+---
+
+### Phase 1 — Financial accounts and payment methods
+
+**Scope.** Introduce the account/payment-method dimension the app has never had.
+Backfill every historical expense to a default account so nothing becomes
+orphaned.
+
+**Dependencies.** Phase 0.
+
+**Database changes.**
+```sql
+financial_accounts(id, household_id, owner_user_id, institution, kind,
+                   label, currency, settles_to_account_id, active)
+payment_methods(id, account_id, label, wallet_card_name, last4, active)
+expenses.payment_method_id          -- nullable; backfilled
+expenses.verification               -- 'settled'|'notified'|'observed'|'manual'
+currencies(code, decimals, rounding, min_per_eur, max_per_eur, active)
+```
+`settles_to_account_id` is what makes settlement detection deterministic: a
+credit card points at the account that pays it, so the monthly collection is
+recognisable as a transfer rather than guessed at.
+
+**Files affected.** New migration; `import-core.ts` (accept and persist
+`payment_method_id`, read currencies from the table); `app.js` (Settings →
+Accounts, currency list); `i18n.js` (3 languages).
+
+**Acceptance criteria.**
+* Every existing expense has a `payment_method_id` after backfill; none is deleted or re-dated.
+* Totals shown in the app are identical before and after the migration.
+* A card can declare the account that settles it.
+* Adding a currency is one row, with no code change.
+
+**Required tests.** Backfill correctness on a seeded dataset; totals-unchanged
+assertion; currency registry replacing the hardcoded lists; settlement-link
+constraint.
+
+**Migration & rollback.** Purely additive — new tables plus nullable columns.
+Rollback is dropping the new columns and tables; no existing data is modified
+other than the backfill, which writes only to the new nullable column.
+
+**Model.** Opus for the schema and backfill; Sonnet for the Settings UI.
+
+---
+
+### Phase 2 — Central Transaction Reconciliation Engine
+
+**Scope.** The core. `transaction_events`, the matching rules of §2.3, the
+confidence ladder of §2.2, source-aware dedupe, and the transfer/settlement
+exclusion that stops a credit-card payment being counted twice.
+
+**Dependencies.** Phase 1.
+
+**Database changes.**
+```sql
+transaction_events(id, household_id, account_id, payment_method_id, source,
+                   source_event_id, confidence, amount_value, amount_currency,
+                   merchant_raw, occurred_at, expense_id, match_method,
+                   needs_review, review_reason, created_at)
+expenses.is_transfer, expenses.counterpart_account_id
+```
+Partial unique index on `(source, source_event_id)`. Dedupe layers become
+per-source policy rather than one global rule.
+
+**Files affected.** New migration; `_shared/reconciliation.ts` (new, pure);
+`_shared/import-core.ts` (route through the engine).
+
+**Acceptance criteria.**
+* Three events for one purchase (Apple Pay + Wise email + statement line) produce exactly **one** expense, at `settled`.
+* Two genuinely separate identical purchases in the same minute produce **two** expenses.
+* A credit-card settlement debit is marked `is_transfer` and excluded from spend totals.
+* A lower-confidence event never overwrites a higher-confidence one.
+* Reconciliation is deterministic: the same inputs in any order give the same result.
+
+**Required tests.** The heaviest suite in the plan. Every pair and triple of
+sources; ordering independence (events arriving out of order); the
+identical-purchases case; pre-auth vs settlement amount drift; transfer
+detection; fuzzy-match threshold boundaries.
+
+**Migration & rollback.** Additive. The engine runs **alongside** the existing
+path behind a flag and is compared against it before taking over, so rollback is
+flipping the flag — not a data migration.
+
+**Model.** Opus. This is the hardest correctness problem in the roadmap.
+
+---
+
+### Phase 3 — Migrate Wise and Gmail onto the engine
+
+**Scope.** Move the working Wise/Gmail import to emit `transaction_events`
+instead of writing expenses directly. Backfill historical
+`email_import_messages` rows into events. Add the three unparsed templates
+observed in the live mailbox: **ATM withdrawal**, **refund**, **cashback**.
+
+**Dependencies.** Phase 2.
+
+**Database changes.** Backfill only; `email_import_messages` is retained
+read-only as history.
+
+**Files affected.** `_shared/email-import-core.ts` (replace the hardcoded
+`wiseEmailParser` import with a registry), `_shared/parse-wise-email.ts`,
+`_shared/gmail-sync.ts`, new migration for the backfill.
+
+**Acceptance criteria.**
+* **Wise import keeps working with no interruption at any point.**
+* Historical ledger rows appear as events linked to their existing expenses.
+* A refund reduces the balance instead of being silently skipped.
+* ATM withdrawals and cashback are classified explicitly, not as `unparsed`.
+* No duplicate expense is created during or after the migration.
+
+**Required tests.** Existing Wise tests must pass unchanged. New template tests
+built from the real messages now in the mailbox. A migration test proving old
+ledger rows map 1:1 to events.
+
+**Migration & rollback.** Run both paths in parallel and diff for one week
+before cutting over. Rollback: revert the registry to the direct Wise parser;
+events already written are inert.
+
+**Model.** Opus for the cutover strategy; Sonnet for the individual parsers.
+
+---
+
+### Phase 4 — Apple Pay Shortcuts webhook
+
+**Scope.** `apple-pay-webhook` Edge Function, token issue/revoke, Wallet-card →
+payment-method mapping, Shortcut setup instructions.
+
+**Dependencies.** Phases 1, 2. **Also blocked on one real captured payload** —
+see Open Questions.
+
+**Database changes.**
+```sql
+apple_pay_connections(id, user_id, token_sha256, enabled, status,
+                      last_event_at, last_error, created_at)
+```
+Store the SHA-256 of the token, never the token. The alias model stores
+plaintext because the token lives in an email address; a bearer token has no such
+constraint and the iPhone holds the only copy.
+
+**Files affected.** `supabase/functions/apple-pay-webhook/index.ts` (new),
+`_shared/apple-pay.ts` (new, pure parsing), new migration, `app.js` Settings,
+`i18n.js`, `supabase/APPLE_PAY_SETUP.md` (new).
+
+**Acceptance criteria.**
+* Valid token → event accepted; invalid, revoked or missing token → 401, nothing written.
+* The same event id twice → one event.
+* Missing currency → `needs_review`, **never** a guessed currency.
+* Unknown Wallet card → event stored, flagged, never dropped.
+* Invalid amount → rejected with a clear reason, logged without the amount.
+* No service-role key ever reaches the device.
+* Repeated identical purchases are not collapsed.
+
+**Required tests.** Authentication (valid/invalid/revoked/absent); duplicate
+event ids; missing and malformed currency; unknown card; invalid amounts;
+oversized payloads; and the existing expense suite unchanged.
+
+**Migration & rollback.** Additive. Rollback: revoke the token — the Shortcut
+then fails closed and the payment experience is unaffected.
+
+**Model.** Sonnet — it follows `inbound-email`'s established pattern closely.
+Opus for the currency-resolution rules.
+
+---
+
+### Phase 5 — Statement import
+
+**Scope.** Upload CSV/MT940/CAMT.053 from ABN AMRO and ICS. Statements are the
+authoritative `settled` source, so this is what finally confirms everything else.
+This is the only phase requiring a manual action per cycle, and it is the
+unavoidable consequence of declining banking APIs — ICS is unreachable by PSD2 in
+any case (see `MULTIBANK_PLAN.md` §1).
+
+**Dependencies.** Phases 1, 2.
+
+**Database changes.** `statement_imports(id, household_id, account_id, filename,
+period_start, period_end, row_count, imported_by, created_at)`.
+
+**Files affected.** `_shared/parse-statement-*.ts` (new, one per format),
+`statement-import` function or a client-side parse + authenticated insert,
+`app.js` upload UI, new migration.
+
+**Acceptance criteria.**
+* Re-importing an overlapping period creates no duplicates.
+* Statement lines upgrade matching provisional events to `settled`.
+* Lines with no provisional match become new expenses.
+* Unmatched provisional events older than the statement period are surfaced for review.
+
+**Required tests.** Each format against real anonymised samples; overlapping
+re-import; matching against existing provisional events; malformed files.
+
+**Migration & rollback.** Additive. An import is reversible as a unit via
+`statement_imports.id`.
+
+**Model.** Sonnet; Opus if MT940/CAMT parsing proves awkward.
+
+---
+
+### Phase 6 — Recurring expenses and subscriptions
+
+**Scope.** Detect recurring patterns across events, flag an expected charge that
+did not arrive, and reconcile subscriptions against their expected amount.
+
+**Dependencies.** Phases 2, 5 — needs reliable settled history to learn from.
+
+**Database changes.** `recurring_rules(id, household_id, payment_method_id,
+merchant_pattern, expected_amount, currency, cadence, next_expected_on, active)`.
+
+**Files affected.** `_shared/recurrence.ts` (new, pure), `app.js`, new migration.
+
+**Acceptance criteria.** A monthly subscription is detected after three
+occurrences; a missed charge is flagged; a price change is surfaced rather than
+silently accepted.
+
+**Required tests.** Detection across cadences; false-positive resistance on
+irregular spending; price-change detection.
+
+**Migration & rollback.** Additive, advisory only — no expense is created
+automatically from a rule.
+
+**Model.** Sonnet.
+
+---
+
+### Phase 7 — Financial control and import dashboard
+
+**Scope.** One screen: per-account coverage, last successful import per source,
+the review queue, unmatched provisional events, failed imports, reconciliation
+rate.
+
+**Dependencies.** All previous phases.
+
+**Database changes.** None — read-only views over existing tables.
+
+**Files affected.** `app.js`, `sync-health.js` (extend to multi-source),
+`i18n.js`, possibly one SQL view migration.
+
+**Acceptance criteria.** Every source's health visible in one place; the review
+queue is actionable (approve/merge/discard); consistent with the existing design
+system; works on mobile.
+
+**Required tests.** Extended `sync-health.test.js` for multi-source states;
+review-queue state transitions.
+
+**Model.** Sonnet.
+
+---
+
+## 4. Cross-cutting rules
+
+* **Wise must keep working at every point.** No phase may leave it broken between commits.
+* **Additive migrations only.** No existing table, column, policy, grant or row is dropped or rewritten without a separate, explicitly approved decision.
+* **No AI in matching or parsing.** Deterministic, reproducible, testable. AI categorisation stays behind its existing flag.
+* **Privacy-conscious logging.** No merchant, amount, token or address in logs — the rule already stated in `inbound-email/index.ts`.
+* **Nothing deploys without approval.** CI deploys from `main`; phases land on a branch.
+
+## 5. Open questions
+
+| # | Question | Blocks |
+|---|---|---|
+| 1 | One real Apple Pay payload captured to a throwaway endpoint. Reports conflict on whether Amount arrives as a number or as region-formatted text with a symbol, and no source confirms a currency code field exists. | Phase 4 |
+| 2 | Is KES needed now, or is the registry (Phase 1) enough for later? | Phase 1 scope |
+| 3 | Delete the retired Wise API code in Phase 0, or leave it? | Phase 0 scope |
+| 4 | Did the EUR 1 Amex spending-alert test produce a per-transaction email? | Phase 3 scope |
+| 5 | Can a staging Supabase project be created for Phase 0 replay testing, or should a local container be used? | Phase 0 method |
+
+## 6. Status log
+
+Future sessions: append one row per completed phase. Do not edit earlier rows.
+
+| Phase | Status | Date | Tests | Notes |
+|---|---|---|---|---|
+| — | Roadmap written, awaiting approval | 2026-12-08 | 1236 passed, 0 failed (pre-existing suite) | No phase started |
