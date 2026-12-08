@@ -149,8 +149,10 @@ jobs:
 
       # Explicit allowlist, never `supabase functions deploy` with no name:
       # that would deploy every folder under supabase/functions/, including
-      # three whose own headers say they must not be deployed
-      # (provider-connect, wise-sync: OBSOLETE; inbound-email: INACTIVE).
+      # inbound-email, whose own header says it is INACTIVE -- kept, unbroken
+      # and still tested, as the fallback adapter for a mailbox the app cannot
+      # poll. (provider-connect and wise-sync were also on this list until the
+      # retired Wise API path was deleted.)
       #
       # verify_jwt for each function comes from supabase/config.toml, so no
       # --no-verify-jwt flag is needed or wanted here.
@@ -189,5 +191,5 @@ jobs:
             echo "- Migrations: pending only (already-applied ones skipped)"
             echo "- Functions deployed: gmail-sync, gmail-oauth-start,"
             echo "  gmail-oauth-callback, gmail-disconnect, scan-receipt, calendar-feed"
-            echo "- Not deployed, not deleted: provider-connect, wise-sync, inbound-email"
+            echo "- Not deployed, not deleted: inbound-email (INACTIVE, kept as a fallback adapter)"
           } >> "$GITHUB_STEP_SUMMARY"

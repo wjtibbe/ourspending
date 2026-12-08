@@ -1,9 +1,12 @@
 // AES-256-GCM for provider access tokens.
 //
-// Extracted verbatim from provider-connect so the connect flow and the sync
-// job share one implementation rather than two that can drift apart. The
-// key lives only in Edge Function secrets (PROVIDER_ENCRYPTION_KEY) and is
-// never sent to a browser.
+// Originally extracted from the provider-connect function, so the connect
+// flow and the sync job would share one implementation rather than two that
+// could drift apart. Both of those were removed with the retired Wise API
+// path; this module outlived them and is now shared by the Gmail OAuth
+// functions (oauth-callback, disconnect, sync) and the inbound-email adapter.
+// The key lives only in Edge Function secrets (PROVIDER_ENCRYPTION_KEY) and
+// is never sent to a browser.
 //
 // There is deliberately NO plaintext fallback: a missing key must fail loudly
 // rather than quietly storing a bare token.

@@ -17,7 +17,7 @@ import { safeError } from "../_shared/import-core.ts";
 const GOOGLE_CLIENT_ID = Deno.env.get("GOOGLE_CLIENT_ID");
 const GOOGLE_REDIRECT_URI = Deno.env.get("GOOGLE_REDIRECT_URI");
 
-// Matches provider-connect's established pattern. supabase-js's
+// Matches the pattern the other gmail-* functions use. supabase-js's
 // functions.invoke() always sends apikey and x-client-info alongside
 // authorization and content-type -- omitting either from Allow-Headers
 // makes the browser's CORS preflight fail closed with no error surfaced to
