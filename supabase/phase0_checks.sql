@@ -8,16 +8,18 @@
 -- job's existence and schedule but never its command, which embeds the
 -- endpoint and the shared secret.
 --
--- Run: Supabase dashboard -> SQL Editor -> New query -> paste -> Run.
--- Each section returns its own result set; copy them all.
+-- RUN THEM ONE AT A TIME. The Supabase SQL Editor displays only the LAST
+-- result set of a multi-statement run, so pasting this whole file shows you
+-- query 8 and silently discards the other seven. Each numbered block below is
+-- self-contained: select one, run it, read it, move on.
 
 -- ============================================================
---  1. Is the hourly Gmail sync installed and ready?
+--  QUERY 1 of 8 — Is the hourly Gmail sync installed and ready?
 -- ============================================================
 select jsonb_pretty(public.gmail_cron_health()) as gmail_cron_health;
 
 -- ============================================================
---  2. Is the Gmail connection itself healthy?
+--  QUERY 2 of 8 — Is the Gmail connection itself healthy?
 -- ============================================================
 -- Deliberately omits account_email, granted_scopes and every credential
 -- column. `hours_since_success` is the number that matters: sync-health.js
@@ -45,7 +47,7 @@ from public.email_import_connections
 order by created_at;
 
 -- ============================================================
---  3. Is the Wise email import actually landing expenses?
+--  QUERY 3 of 8 — Ledger state breakdown
 -- ============================================================
 -- Counts and states only. See supabase/ledger_status.sql for the fuller view.
 select
@@ -65,7 +67,9 @@ from public.email_import_messages
 group by status, skip_reason
 order by on_next_sync desc, messages desc;
 
--- How recently did an import actually produce an expense?
+-- ------------------------------------------------------------------
+--  QUERY 4 of 8 — How recently did an import produce an expense?
+-- ------------------------------------------------------------------
 select
   count(*)                                                   as imported_total,
   count(*) filter (where received_at > now() - interval '7 days')
@@ -75,7 +79,7 @@ from public.email_import_messages
 where status = 'imported';
 
 -- ============================================================
---  4. Household timezone, as it stands
+--  QUERY 5 of 8 — Household timezone, as it stands
 -- ============================================================
 select
   id,
@@ -85,7 +89,7 @@ from public.households
 order by created_at;
 
 -- ============================================================
---  5. How many historical expenses are filed on the wrong day?
+--  QUERY 6 of 8 — How many historical expenses are filed on the wrong day?
 -- ============================================================
 -- ASSESSMENT ONLY. This modifies nothing.
 --
@@ -108,7 +112,9 @@ select
   )                                                          as would_shift_under_bogota
 from public.expenses;
 
--- The shape of the discrepancy: how far off, and over what period.
+-- ------------------------------------------------------------------
+--  QUERY 7 of 8 — The shape of the discrepancy: how far off, over what period
+-- ------------------------------------------------------------------
 -- A healthy result is every row at -1 (filed a day late), none at +1.
 select
   (occurred_at at time zone 'America/Bogota')::date - spent_on as day_offset,
@@ -121,7 +127,11 @@ where occurred_at is not null
 group by 1
 order by 1;
 
--- Which source produced the misfiled rows, and when the problem starts.
+-- ------------------------------------------------------------------
+--  QUERY 8 of 8 — Which source produced the misfiled rows
+--  ANSWERED 2026-12-08: 54 rows, all source=wise, occurred_at_source=
+--  gmail_internal_date. The import pipeline, as expected.
+-- ------------------------------------------------------------------
 select
   coalesce(source_provider, '(manual)')  as source,
   coalesce(occurred_at_source, '-')      as occurred_at_source,
