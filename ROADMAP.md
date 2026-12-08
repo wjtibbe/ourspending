@@ -518,6 +518,61 @@ confirmed by reading the call site, not by executing it against PostgREST.
 Neither is fixed — both are behaviour changes needing a decision, not schema
 capture.
 
+#### Production facts, read directly via the Supabase MCP connector 2026-12-08
+
+The connector gives read access to `cleeaaqyhmevacsfjawi` ("Project WJ"),
+`ACTIVE_HEALTHY`, **PostgreSQL 17.11**. Note the version: the replay runs
+16.15, so the function-body md5 comparison in `inspect_schema_deep.sql` may
+differ for formatting reasons alone. The column and constraint comparison is
+unaffected -- it reads `information_schema`, which is stable across versions.
+
+| Fact | Value |
+|---|---|
+| Tables | 19, RLS enabled on every one -- matches the replay exactly |
+| Expenses | 1,229 |
+| Email ledger | 279 messages: 207 imported, **72 unparsed** |
+| Households | **2**, not 1 |
+| Profiles | 4 |
+
+**The hourly Gmail sync has never existed.** `gmail_cron_health()` returns
+`ready: false` with `cron_extension_installed: true`,
+`net_extension_installed: true`, but `vault_url_configured: false`,
+`vault_secret_configured: false` and `job_installed: false`. The extensions
+were installed; the Vault bootstrap (RUNBOOK steps 3-5) never was. Every
+import to date has been a manual "Sync now".
+
+**The Gmail OAuth connection is healthy** -- enabled, active, no
+`last_error`. The November breakage is resolved. `sync-health.js` reports
+DELAYED only because no cron job exists to run it.
+
+**72 of 279 messages (26%) are `unparsed`**, reason
+`parser_awaiting_samples`, spanning 2026-08-17 to 2026-12-07, 14 of them in
+the last 30 days. All RETRYABLE. These are the ATM-withdrawal, refund and
+cashback templates seen in the live mailbox -- Phase 3 work, and a real gap
+in the expense record today.
+
+**There are two households, and the second changes two plans:**
+
+| Household | Members | Expenses | Timezone | Invite code |
+|---|---|---|---|---|
+| Steffie & WJ | 2 | 1,229 | not set | 8 chars (weak) |
+| Jim & Melissa | 1 | 0 | not set | 8 chars (weak) |
+
+Both carry the weak 32-bit code. Jim & Melissa has **one open slot**, so an
+invite may still be outstanding -- rotating that code could break someone
+mid-signup, which is exactly the case `rotate_invite_codes.sql` step 1 flags.
+And RUNBOOK step 7's warning now applies literally: with more than one
+household, the timezone is not a single decision.
+
+**Date discrepancy, assessed and NOT modified:** 54 expenses are filed one
+day early, out of 155 that carry `occurred_at` -- 35% of judgeable rows.
+Every one is `day_offset = -1`; none is `+1`, so the error is uniform and
+systematic rather than scattered. The span is 2026-08-26 to 2026-12-08, and
+all 54 came from `source=wise`, `occurred_at_source=gmail_internal_date`.
+The other 1,074 expenses have no `occurred_at` (manual entries, and imports
+predating `20260824100000`) and cannot be judged, so they are not counted as
+wrong.
+
 Outstanding, owner only:
 
 * **Decide on defects A and B above.**
