@@ -43,6 +43,8 @@ const MIGRATIONS = path.join(REPO, "supabase", "migrations");
 const SHIM = path.join(__dirname, "fixtures", "supabase-shim.sql");
 const DB = "osreplay_test";
 const URL = process.env.DATABASE_URL || null;
+/** Major version production runs; CI pins the same. Verified 2026-12-08. */
+const PROD_MAJOR = 17;
 
 // --- plumbing --------------------------------------------------------------
 
@@ -101,6 +103,25 @@ const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql")).sort(
 admin(`drop database if exists ${DB}`);
 admin(`create database ${DB}`);
 psql(["-q", "-f", SHIM]);
+
+console.log("\n-- server version --");
+{
+  // Production (cleeaaqyhmevacsfjawi) runs PostgreSQL 17.11, verified
+  // 2026-12-08. CI pins postgres:17 to match. A local run may be on another
+  // major -- this container only offers 16 and neither PGDG nor Docker is
+  // reachable from it -- so the mismatch is REPORTED rather than failed:
+  // making it fatal would just stop anyone running the suite locally.
+  // Replaying on the wrong major can miss a behaviour change that only
+  // appears in production, so when this prints a warning, trust CI over the
+  // local result.
+  const major = Number(scalar("show server_version_num")) / 10000 | 0;
+  check(`server is PostgreSQL ${major}`, Number.isFinite(major) && major >= 16,
+    String(major));
+  if (major !== PROD_MAJOR) {
+    console.log(`  NOTE  production runs PostgreSQL ${PROD_MAJOR}; this is ${major}.`);
+    console.log("        CI runs 17. Treat a local-only pass as weaker evidence.");
+  }
+}
 
 console.log("\n-- pass 1: every migration applies to an empty database --");
 {

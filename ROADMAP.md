@@ -564,14 +564,117 @@ mid-signup, which is exactly the case `rotate_invite_codes.sql` step 1 flags.
 And RUNBOOK step 7's warning now applies literally: with more than one
 household, the timezone is not a single decision.
 
-**Date discrepancy, assessed and NOT modified:** 54 expenses are filed one
-day early, out of 155 that carry `occurred_at` -- 35% of judgeable rows.
-Every one is `day_offset = -1`; none is `+1`, so the error is uniform and
-systematic rather than scattered. The span is 2026-08-26 to 2026-12-08, and
-all 54 came from `source=wise`, `occurred_at_source=gmail_internal_date`.
-The other 1,074 expenses have no `occurred_at` (manual entries, and imports
-predating `20260824100000`) and cannot be judged, so they are not counted as
-wrong.
+**Date discrepancy, assessed and NOT modified.** 54 of the 155 expenses
+that carry `occurred_at` -- 35% of judgeable rows -- have a `spent_on` that
+differs from the Bogota-local date of their timestamp. Every one is
+`day_offset = -1`; none is `+1`, so the difference is uniform rather than
+scattered. The span is 2026-08-26 to 2026-12-08 and all 54 came from
+`source=wise`, `occurred_at_source=gmail_internal_date`. The other 1,074
+expenses have no `occurred_at` (manual entries, and imports predating
+`20260824100000`), so there is nothing to compare them against and they are
+not counted.
+
+READ THE SIGN CAREFULLY. The measure is
+`(occurred_at at time zone 'America/Bogota')::date - spent_on`, so `-1`
+means the Bogota-local date is one day EARLIER than the stored date -- i.e.
+the stored date is one day LATE. An earlier revision of this file said
+"filed one day early", which is backwards.
+
+AND DO NOT TREAT THIS AS 54 KNOWN-WRONG ROWS. For all 54,
+`occurred_at_source` is `gmail_internal_date`: the instant Gmail received
+the notification, not the instant the card was used. Delivery lag means that
+timestamp is itself an upper bound on the transaction time, so a "correction"
+derived from it would be a second approximation replacing the first, not a
+move from wrong to right. Only `wise_explicit` timestamps would be
+authoritative, and none of these are. This is a reason to leave history
+alone, not a backlog of repairs.
+
+#### Deep schema inspection, completed 2026-12-08
+
+Policies, grants, indexes, triggers, functions, publications and extensions
+compared against a replay. **Triggers (12) and RLS policies (34) match
+exactly.** Seven differences were found in indexes and publications; all are
+now fixed in `00000000000000_base_schema.sql`, and a re-run shows indexes and
+publications **identical**.
+
+| Difference | Resolution |
+|---|---|
+| Repo invented `expenses_household_idx`, `expenses_spent_on_idx` (DESC), `profiles_household_idx` | Removed — production has none of them |
+| Production has `expenses_household_date_idx (household_id, spent_on)` | Added |
+| Production publishes `budgets`, `expenses`, `households` on `supabase_realtime`; no migration did | Added, guarded |
+
+That last one was material: a rebuilt database would have had live sync on
+calendar, groceries and categories but **not on expenses** — two phones
+would have silently stopped seeing each other's spending.
+
+Functions match on security type, volatility and pinned `search_path`,
+except for the three not yet deployed (`generate_invite_code`,
+`ensure_retention_jobs`, `retention_job_schedules`) and `create_household`,
+whose `search_path` fix is in this branch. Noted but not changed:
+`touch_updated_at()`, `gmail_sync_cron_schedule()` and
+`wise_transactions_default_transaction_id()` pin no `search_path` in either
+environment. All three are SECURITY INVOKER, so the risk is low; hardening
+them is not Phase 0 scope.
+
+**PostgreSQL version:** production runs 17.11. CI now pins `postgres:17` (was
+16). The local replay in a cloud session stays on 16 — neither PGDG nor
+Docker is reachable from that container — so the test prints a warning when
+the major differs, and a local-only pass is weaker evidence than CI.
+
+#### Retention jobs: exactly what they remove (Phase 0 item 5)
+
+**`purge_expired_email_raw_content(p_limit integer default 5000)`**
+
+Deletes **no rows**. Sets `raw_text`, `raw_html` and `raw_content_expires_at`
+to NULL where `raw_content_expires_at <= now()`. Batched 5,000 per call with
+`for update skip locked`.
+
+* **Retention:** 7 days from receipt (`retentionExpiry()`,
+  `email-import-core.ts:232`), and cleared **early** on a successful import
+  (lines 373–375) — a message that parsed needs no diagnosis.
+* **Import idempotency: NOT affected.** All four dedupe keys
+  (`provider_message_id`, `rfc_message_id`, `external_ref`, `fingerprint`),
+  plus `expense_id`, `status` and every extracted field, are untouched. A
+  purged message still cannot be re-imported: layer 1 claims it by id.
+* **Reconciliation: affected in one specific way.** Once a body is gone, an
+  old message can no longer be re-parsed from the ledger. It would have to
+  be re-fetched from Gmail, and the import window is 8 days.
+
+**`purge_email_import_oauth_states()`**
+
+Deletes rows: `where expires_at < now() - interval '1 day' or consumed_at is
+not null`. These are single-use OAuth CSRF state tokens, not ledger records.
+No effect on reconciliation or idempotency. One row in production.
+
+#### THE 72 UNPARSED MESSAGES — Phase 3 priority, and a merge blocker
+
+72 of 279 ledger messages (26%) are `unparsed` with reason
+`parser_awaiting_samples`, spanning 2026-08-17 to 2026-12-07, 14 in the last
+30 days. **None has a merchant or a currency extracted** — the parser bailed
+before reading anything, which is consistent with a template it does not
+recognise rather than a parsing error.
+
+From the live mailbox these are the ATM-withdrawal, refund and cashback
+notifications. **They must not be converted into expenses by default:**
+
+* a **refund** is money returning — booking it as spend doubles the error;
+* a **cashback** credit is not a purchase;
+* an **ATM withdrawal** moves money between the account and cash in hand. It
+  is a transfer, not consumption, and booking it as an expense double-counts
+  everything later bought with that cash.
+
+Each needs a deliberate `direction`/`status` decision in the Phase 2
+confidence model, not a parser that merely extracts an amount.
+
+**THE BLOCKER.** All 72 still hold their raw bodies, and **58 are already
+past expiry**. Merging PR #11 installs `purge-email-raw-content`, whose first
+run at 03:20 would permanently destroy those 58 bodies — the exact samples
+needed to build the three parsers. They cannot be recovered: the Gmail
+lookback is 8 days and these reach back to August.
+
+Resolve before merging. Either capture the 72 bodies as sanitised test
+fixtures first, or push `raw_content_expires_at` out for `status='unparsed'`
+rows so the job skips them until Phase 3 has what it needs.
 
 Outstanding, owner only:
 

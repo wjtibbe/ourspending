@@ -150,7 +150,9 @@ alter table public.profiles
   add column if not exists slot integer,
   add column if not exists created_at timestamptz not null default now();
 
-create index if not exists profiles_household_idx on public.profiles (household_id);
+-- No profiles_household_idx: production has none. Lookups by household are
+-- served by profiles_household_slot_unique, the partial unique index
+-- 20260729012421_multiuser.sql creates on (household_id, slot).
 
 -- ------------------------------------------------------------------
 -- 3. Expenses — the household ledger
@@ -200,8 +202,11 @@ alter table public.expenses
   add column if not exists created_by uuid references auth.users(id),
   add column if not exists created_at timestamptz not null default now();
 
-create index if not exists expenses_household_idx on public.expenses (household_id);
-create index if not exists expenses_spent_on_idx on public.expenses (household_id, spent_on desc);
+-- Production's index, verified 2026-12-08: ONE composite index, ascending.
+-- An earlier revision of this file invented two (expenses_household_idx and
+-- a DESC expenses_spent_on_idx) that production does not have.
+create index if not exists expenses_household_date_idx
+  on public.expenses (household_id, spent_on);
 
 -- ------------------------------------------------------------------
 -- 4. Budgets — one monthly EUR target per category per household
@@ -274,3 +279,33 @@ grant select on public.households, public.profiles to authenticated;
 grant select, insert, update, delete on public.expenses, public.budgets to authenticated;
 grant all on public.households, public.profiles, public.expenses,
   public.budgets to service_role;
+
+-- ------------------------------------------------------------------
+-- 7. Realtime
+-- ------------------------------------------------------------------
+-- Production publishes SIX tables on supabase_realtime; three of them --
+-- budgets, expenses and households -- are added by no migration and were
+-- added by hand. Without this block a rebuilt database would have live sync
+-- on calendar_events, groceries and household_categories but NOT on the
+-- app's core financial tables, so two phones would silently stop seeing each
+-- other's expenses. Verified against production 2026-12-08.
+--
+-- The other three are added by their own migrations (groceries, calendar,
+-- multiuser) and are not repeated here.
+--
+-- Guarded the same way those migrations guard theirs: adding a table that is
+-- already a member raises duplicate_object.
+do $$
+declare t text;
+begin
+  if not exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    return;  -- no publication on this instance; nothing to join
+  end if;
+  foreach t in array array['households', 'expenses', 'budgets'] loop
+    begin
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    exception when duplicate_object then null;
+    end;
+  end loop;
+end
+$$;
