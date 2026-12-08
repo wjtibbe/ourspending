@@ -666,15 +666,20 @@ notifications. **They must not be converted into expenses by default:**
 Each needs a deliberate `direction`/`status` decision in the Phase 2
 confidence model, not a parser that merely extracts an amount.
 
-**THE BLOCKER.** All 72 still hold their raw bodies, and **58 are already
-past expiry**. Merging PR #11 installs `purge-email-raw-content`, whose first
-run at 03:20 would permanently destroy those 58 bodies — the exact samples
-needed to build the three parsers. They cannot be recovered: the Gmail
-lookback is 8 days and these reach back to August.
+**RESOLVED 2026-12-08 — no longer a blocker.** The owner decided not to
+preserve the historical bodies: the priority is reliable processing going
+forward, not recovering past emails. The retention job is therefore allowed
+to purge on its intended 7-day policy, and the 58 already-expired bodies
+will go on its first run. No fixtures are to be built from historical
+personal financial data.
 
-Resolve before merging. Either capture the 72 bodies as sanitised test
-fixtures first, or push `raw_content_expires_at` out for `status='unparsed'`
-rows so the job skips them until Phase 3 has what it needs.
+What that costs, stated plainly so a future session does not go looking:
+the three missing templates cannot be reconstructed from the ledger after
+that run. Phase 3 builds them from **new** samples captured as they arrive,
+with fixtures written from those. The 72 ledger rows themselves survive --
+only the bodies are cleared -- so their ids, dedupe keys, status and
+retryability are all intact, and a future parser can still pick them up if
+the message is inside Gmail's 8-day window at the time.
 
 Outstanding, owner only:
 
