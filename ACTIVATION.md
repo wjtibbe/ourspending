@@ -98,8 +98,8 @@ affected.
 
 ## 4. Apple Pay — each phone, ~5 min
 
-Do this on the phone itself: **Settings → Apple Pay** shows the steps with
-the URL and body ready to copy.
+Do this on the phone itself: tap **📡** in the header → **Connect** →
+**Apple Pay**, which shows the steps with the URL and body ready to copy.
 
 1. **Set up Apple Pay on this phone** → copy the token. **Shown once.**
 2. Shortcuts → Automation → New → **Create Personal Automation** →
@@ -133,8 +133,8 @@ This is the test that matters, because it is the only one that proves the
 pieces work **together**.
 
 1. Pay something small with Apple Pay on a Wise card.
-2. **Within a minute:** the expense appears, and Settings → Apple Pay shows
-   **Working**.
+2. **Within a minute:** the expense appears, and 📡 → **Status** shows Apple
+   Pay as **Working**.
 3. **Within the hour:** the Wise email arrives and is imported.
 4. **Check there is still ONE expense for that payment**, not two.
 
@@ -152,14 +152,32 @@ on the second.
 
 If you get two different `expense_id`s, the likely cause is the Wallet card
 name not matching the card in Settings → Accounts & cards — the tap could
-not be attributed to the account, so it had nothing to match against.
+not be attributed to the account, so it had nothing to match against. 📡 →
+**Checks** will show the pair under "Possibly recorded twice".
 
 ---
 
 ## Afterwards
 
-- **Settings → Imports** — the review queue (usually empty) and what the
-  email import did with each message.
+Everything below now lives behind **📡** in the header, not in Settings.
+
+- **Status** — all three integrations, their last SUCCESS (not their last
+  attempt), and every account with its cards.
+- **Activity** — what arrived, from which source, and how well confirmed.
+- **Coverage** — which periods a bank has actually told you about, the gaps,
+  and the statement upload right underneath them.
+- **Checks** — the review queue (usually empty), observations a statement
+  never confirmed, and anything that looks recorded twice. Nothing here acts
+  on its own.
+- **Recurring** — subscriptions: what is expected next, what did not
+  arrive, and which prices went up. Everything on it is a forecast; nothing
+  there is in any total and nothing there creates a transaction.
+- **Breakdown** — spending by person, account, payment method and category,
+  with refunds, cashback, fees and transfers kept apart.
+- **Connect** — connecting the mailbox and setting up Apple Pay.
+
+Step 3's SQL is no longer the only way to check on the engine: once the flag
+is on, 📡 → Activity shows the same thing in the app.
 - `RUNBOOK.md` step 11 — adding a currency.
 - Anything stuck: the review queue explains each item and offers the two or
   three things you can do about it.

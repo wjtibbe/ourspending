@@ -1166,7 +1166,18 @@ function Dashboard({
     onClick: () => setTab("settings"),
     title: t("settings"),
     "aria-label": t("settings")
-  }, "⚙"))), /*#__PURE__*/React.createElement("div", {
+  }, "⚙"), /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.iconBtn,
+      ...(tab === "control" ? {
+        border: "1px solid var(--green)",
+        color: "var(--green)"
+      } : {})
+    },
+    onClick: () => setTab("control"),
+    title: t("cc_title"),
+    "aria-label": t("cc_title")
+  }, "📡"))), /*#__PURE__*/React.createElement("div", {
     style: S.ratesLine
   }, /*#__PURE__*/React.createElement("span", null, "1€ = $", rates.usdPerEur.toFixed(2), " · COP ", Math.round(rates.copPerEur).toLocaleString(numLocale()), /*#__PURE__*/React.createElement("span", {
     style: {
@@ -1263,7 +1274,22 @@ function Dashboard({
     },
     onHouseholdChanged: loadAll,
     showToast: showToast,
+    onOpenControl: () => setTab("control"),
     onSignOut: () => db.auth.signOut()
+  }), tab === "control" && /*#__PURE__*/React.createElement(ControlCentre, {
+    hhId: hhId,
+    user: user,
+    accounts: accounts,
+    cards: cards,
+    expenses: expenses,
+    members: members,
+    people: people,
+    rates: rates,
+    rateMap: rateMap,
+    disp: disp,
+    displayCur: displayCur,
+    showToast: showToast,
+    onChanged: loadAll
   }), tab === "calendar" && /*#__PURE__*/React.createElement(Calendar, {
     hhId: hhId,
     user: user,
@@ -2254,6 +2280,7 @@ function SettingsPage({
   onProfileChanged,
   onHouseholdChanged,
   showToast,
+  onOpenControl,
   onSignOut
 }) {
   const [name, setName] = useState(profile.display_name || "");
@@ -2450,30 +2477,19 @@ function SettingsPage({
     style: S.privacyNote
   }, t("no_household_yet")),
   // ===== IMPORTS: REVIEW QUEUE + HEALTH =====
-  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_imports")), /*#__PURE__*/React.createElement(ReviewQueue, {
-    hhId: hhId,
-    user: user,
-    accounts: accounts || [],
-    expenses: expenses || [],
-    rateMap: rateMap || {},
-    onChanged: onHouseholdChanged,
-    showToast: showToast
-  }), /*#__PURE__*/React.createElement(ImportHealth, {
-    hhId: hhId
-  })),
-  // ===== STATEMENTS =====
-  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_statements")), /*#__PURE__*/React.createElement(StatementImport, {
-    accounts: accounts || [],
-    showToast: showToast,
-    onChanged: onHouseholdChanged
-  })),
-  // ===== APPLE PAY =====
-  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_apple_pay")), /*#__PURE__*/React.createElement(ApplePaySettings, {
-    user: user,
-    cards: cards || [],
-    accounts: accounts || [],
-    showToast: showToast
-  })),
+  // ===== IMPORTS, STATEMENTS, APPLE PAY AND EMAIL =====
+  //
+  // All of it moved to the control centre in Phase 7. Operating the imports
+  // and monitoring them are the same job, and splitting them across two
+  // screens meant seeing a problem on one and going to look for the control
+  // on the other. What is left here is what an everyday Settings page is
+  // for: who you are, what your accounts are, and how money is converted.
+  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_imports")), /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("sec_imports_moved")), /*#__PURE__*/React.createElement("button", {
+    style: S.ghostBtn,
+    onClick: onOpenControl
+  }, t("cc_open"))),
   // ===== ACCOUNTS & CARDS =====
   household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_accounts")), /*#__PURE__*/React.createElement(AccountsSettings, {
     hhId: hhId,
@@ -2489,11 +2505,6 @@ function SettingsPage({
     showToast: showToast
   })),
   // ===== CATEGORIES =====
-  // ===== WISE GMAIL IMPORT =====
-  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_email_import")), /*#__PURE__*/React.createElement(GmailImportSettings, {
-    user: user,
-    showToast: showToast
-  })),
   household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_categories")), /*#__PURE__*/React.createElement(CategorySettings, {
     hhId: hhId,
     user: user,
@@ -3073,7 +3084,13 @@ function StatementImport({
       const body = await call({
         mode: "commit",
         accountId,
-        transactions: toWrite
+        transactions: toWrite,
+        // The period the preview showed, sent back with the rows so the
+        // coverage ledger records exactly the span that was on screen. The
+        // file is not re-read, so this is the only way the server can know
+        // what it covered.
+        period: preview.period || null,
+        format: preview.format
       });
       setDone(body.results);
       setPreview(null);
@@ -3134,6 +3151,19 @@ function StatementImport({
   }, t("st_preview_title", {
     file: fileName || "",
     format: t("st_format_" + preview.format) === "st_format_" + preview.format ? preview.format : t("st_format_" + preview.format)
+  })),
+  // The period, and whether the FILE said so. A CSV cannot claim "and
+  // there was nothing else that week", so coverage built on its rows is a
+  // weaker claim than a period the bank stated -- and the difference is
+  // said here rather than left for the dashboard to imply.
+  preview.period && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.privacyNote,
+      marginTop: 6
+    }
+  }, t(preview.period.source === "stated" ? "st_period_stated" : "st_period_inferred", {
+    from: preview.period.start,
+    to: preview.period.end
   })), ["new", "matched", "duplicate", "review"].map(k => /*#__PURE__*/React.createElement("div", {
     key: k,
     style: {
@@ -3965,6 +3995,757 @@ const firstFieldError = (prefix, errors, order) => {
 
 const ACCOUNT_FIELD_ORDER = ["label", "institution", "kind", "currency", "settles_to_account_id"];
 const CARD_FIELD_ORDER = ["label", "kind", "last4", "wallet_card_name"];
+
+// ---------- Control centre (Phase 7) ----------
+//
+// One screen for operating the whole system, so that checking on it never
+// again means opening the SQL editor.
+//
+// Every verdict on this screen comes from control-dashboard.js, which is
+// pure and unit-tested, or from a view in the database. Nothing here decides
+// whether an integration is healthy, and nothing here invents a number: a
+// fact that is missing is RENDERED as missing. A dashboard that shows green
+// because it has no data is worse than no dashboard, because it is a reason
+// not to look.
+//
+// The everyday spending screens are untouched. This is deliberately a
+// separate destination reached from the header, not a sixth tab competing
+// with Add and Overview.
+
+const CONTROL_STATE_ICON = {
+  healthy: "✅",
+  stale: "💤",
+  never_used: "⏳",
+  failing: "⚠️",
+  reconnect: "🔑",
+  disabled: "⏸️",
+  not_configured: "➖",
+  unknown: "❓"
+};
+const CONTROL_STATE_COLOR = {
+  2: "var(--danger)",
+  1: "var(--muted)",
+  0: "var(--green)"
+};
+const MOVEMENT_ICON = {
+  spend: "🛒",
+  refund: "↩️",
+  cashback: "🎁",
+  fee: "🏷️",
+  transfer: "🔁",
+  credit: "＋"
+};
+const COVERAGE_STATE_ICON = {
+  covered: "✅",
+  has_gaps: "🕳️",
+  stale: "💤",
+  never_imported: "➖"
+};
+const VERIFY_ICON = {
+  settled: "🏦",
+  notified: "✉️",
+  observed: "📱",
+  manual: "✍️"
+};
+// Phase 6. `due` and `arrived` are not problems and are coloured as such;
+// only `missed` and a price change are.
+const RECUR_STATE_ICON = {
+  arrived: "✅",
+  due: "📅",
+  late: "⏰",
+  missed: "⚠️",
+  ended: "⏹️",
+  no_history: "❓",
+  unknown: "❓"
+};
+const RECUR_STATE_SEVERITY = {
+  arrived: 0,
+  due: 0,
+  late: 1,
+  missed: 2,
+  ended: 0,
+  no_history: 1,
+  unknown: 1
+};
+
+/** A label for an account id that may no longer exist. */
+const accountLabel = (accounts, id) => {
+  if (!id) return t("cc_no_account");
+  const a = (accounts || []).find(x => x.id === id);
+  return a ? a.label : t("cc_unknown_account");
+};
+const cardLabel = (cards, id) => {
+  const c = (cards || []).find(x => x.id === id);
+  return c ? c.label : t("cc_unknown_card");
+};
+
+function ControlCentre({
+  hhId,
+  user,
+  accounts,
+  cards,
+  expenses,
+  members,
+  people,
+  rates,
+  rateMap,
+  disp,
+  displayCur,
+  showToast,
+  onChanged
+}) {
+  const [pane, setPane] = useState("status");
+  const [emailConn, setEmailConn] = useState(null);
+  const [appleHealth, setAppleHealth] = useState(null);
+  const [coverage, setCoverage] = useState([]);
+  const [gaps, setGaps] = useState([]);
+  const [recent, setRecent] = useState([]);
+  const [unconfirmed, setUnconfirmed] = useState([]);
+  const [dupes, setDupes] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [range, setRange] = useState("month");
+  const [rules, setRules] = useState([]);
+  const [busyRule, setBusyRule] = useState(null);
+  // Which reads failed. Shown rather than swallowed: a panel that is empty
+  // because a query errored looks exactly like a panel that is empty because
+  // nothing is wrong, and those are opposite conclusions.
+  const [missing, setMissing] = useState([]);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const failed = [];
+    // Each read is independent and its failure costs only its own panel.
+    // PostgREST fails a whole request for one unknown relation, so a project
+    // that has not applied the Phase 7 migration must still get the rest of
+    // the screen.
+    const get = async (name, run) => {
+      try {
+        const { data, error } = await run();
+        if (error) throw error;
+        return data || [];
+      } catch (e) {
+        failed.push(name);
+        return [];
+      }
+    };
+    const [conns, apple, cov, gp, rec, unc, dup, rul] = await Promise.all([
+      get("email", () => db.from("email_import_connections").select("*").eq("user_id", user.id).limit(1)),
+      get("apple_pay", () => db.from("apple_pay_health").select("*").limit(1)),
+      get("coverage", () => db.from("statement_coverage").select("*").eq("household_id", hhId)),
+      get("gaps", () => db.from("statement_coverage_gaps").select("*").eq("household_id", hhId)),
+      get("recent", () => db.from("recent_imported_transactions").select("*").eq("household_id", hhId).order("spent_on", { ascending: false }).limit(60)),
+      get("unconfirmed", () => db.from("unconfirmed_transactions").select("*").eq("household_id", hhId).order("occurred_at", { ascending: false }).limit(50)),
+      get("duplicates", () => db.from("possible_duplicate_expenses").select("*").eq("household_id", hhId).limit(50)),
+      get("recurring", () => db.from("recurring_rules").select("*").eq("household_id", hhId))
+    ]);
+    setEmailConn(conns.length ? conns[0] : null);
+    setAppleHealth(apple.length ? apple[0] : null);
+    setCoverage(cov);
+    setGaps(gp);
+    setRecent(rec);
+    setUnconfirmed(unc);
+    setDupes(dup);
+    setRules(rul);
+    setMissing(failed);
+    setLoading(false);
+  }, [hhId, user.id]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const CD = window.ControlDashboard;
+  const RC = window.Recurrence;
+  const now = new Date();
+  const integrations = CD.integrationRows({
+    emailConnection: emailConn,
+    applePayHealth: appleHealth,
+    statementCoverage: coverage
+  }, now);
+  const coverageRows = CD.coverageByAccount(accounts, coverage, gaps, now);
+
+  // The breakdown's window. Defaults to this month so the figures match what
+  // the Overview shows; the wider ranges exist because a card's settlement
+  // cycle does not fit inside one month.
+  const RANGE_DAYS = { month: null, d90: 90, d365: 365, all: null };
+  const inRange = e => {
+    if (range === "all") return true;
+    if (range === "month") {
+      const d = new Date();
+      return e.spent_on >= `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
+    }
+    const days = RANGE_DAYS[range];
+    const cut = new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10);
+    return e.spent_on >= cut;
+  };
+  // The event kinds the engine recorded, looked up per expense so refunds,
+  // cashback and fees are told apart rather than inferred from a sign.
+  const kindsByExpense = {};
+  recent.forEach(r => {
+    if (r.event_kinds) kindsByExpense[r.expense_id] = r.event_kinds;
+  });
+  const scoped = (expenses || []).filter(inRange).map(e =>
+    kindsByExpense[e.id] ? { ...e, event_kinds: kindsByExpense[e.id] } : e);
+  const bd = CD.breakdown(scoped);
+  const mix = CD.verificationMix(scoped);
+
+  const problems = integrations.filter(r => r.severity === 2).length;
+  const attention = unconfirmed.length + dupes.length + gaps.length;
+  // Only CONFIRMED rules can want attention. A pattern the app merely
+  // noticed must never put a number on a chip.
+  const recurringAttention = RC.needsAttention(
+    rules.filter(r => r.status === "active"), expenses || [],
+    now.toISOString().slice(0, 10)).length;
+
+  const paneBtn = (id, label, badge) => h("button", {
+    key: id,
+    style: { ...S.chip, ...(pane === id ? S.chipOn : {}) },
+    onClick: () => setPane(id)
+  }, badge ? label + " · " + badge : label);
+
+  const money = v => disp(v);
+
+  // --- a row of label + value, the shape most of this screen is made of ---
+  const factRow = (key, label, value, opts) => h("div", {
+    key,
+    style: { ...S.namesRow, marginTop: 6, fontSize: 13, gap: 8 }
+  }, opts && opts.icon ? h("span", null, opts.icon) : null,
+    h("span", { style: { flex: 1, minWidth: 0 } }, label),
+    h("span", {
+      style: {
+        fontWeight: 600,
+        color: opts && opts.color ? opts.color : "var(--ink)",
+        whiteSpace: "nowrap"
+      }
+    }, value));
+
+  // =====================================================================
+  //  Status
+  // =====================================================================
+  const statusPane = () => h("div", null,
+    h("div", { style: S.hero },
+      h("div", { style: S.heroLabel }, t("cc_system")),
+      h("div", { style: { ...S.heroAmount, fontSize: 24, margin: "4px 0 10px" } },
+        problems ? t("cc_problems", { count: problems })
+          : attention ? t("cc_attention", { count: attention })
+          : t("cc_all_clear")),
+      h("div", { style: { fontSize: 12, color: "var(--muted)" } },
+        t("cc_checked", { when: timeAgo(now.toISOString()) }))),
+
+    missing.length > 0 && h("div", { style: S.errBox },
+      t("cc_read_failed", { which: missing.join(", ") })),
+
+    h("h3", { style: { ...S.fieldLabel, marginTop: 18 } }, t("cc_integrations")),
+    integrations.map(r => h("div", { key: r.integration, style: { ...S.provCard, padding: 12 } },
+      h("div", { style: S.provHead },
+        h("span", { style: { fontSize: 18 } }, CONTROL_STATE_ICON[r.state] || "❓"),
+        h("div", { style: { flex: 1, minWidth: 0 } },
+          h("div", { style: S.provName }, t("cc_int_" + r.integration)),
+          h("div", { style: S.provMeta }, r.detail || t("cc_int_" + r.integration + "_hint"))),
+        h("span", {
+          style: {
+            ...S.provPill,
+            background: "var(--bg)",
+            color: CONTROL_STATE_COLOR[r.severity] || "var(--muted)"
+          }
+        }, t("cc_state_" + r.state))),
+      // Last SUCCESS, never last attempt. A job that runs hourly and fails
+      // every time would otherwise look busy and healthy.
+      factRow(r.integration + "-last", t("cc_last_success"),
+        r.lastSuccessAt ? timeAgo(r.lastSuccessAt) : t("cc_never")),
+      r.reason && factRow(r.integration + "-why", t("cc_last_error"),
+        t("cc_err_" + r.reason) === "cc_err_" + r.reason ? r.reason : t("cc_err_" + r.reason),
+        { color: "var(--danger)" }),
+      r.state === "reconnect" && h("div", { style: { ...S.privacyNote, marginTop: 8 } },
+        t("cc_reconnect_hint")))),
+
+    h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("cc_accounts")),
+    !accounts.length
+      ? h("div", { style: S.privacyNote }, t("cc_no_accounts"))
+      : accounts.filter(a => a.active !== false).map(a => {
+        const accCards = (cards || []).filter(c => c.account_id === a.id && c.active !== false);
+        const b = bd.byAccount.find(x => x.accountId === a.id);
+        return h("div", { key: a.id, style: { ...S.provCard, padding: 12 } },
+          h("div", { style: S.provHead },
+            h("span", { style: { fontSize: 18 } }, ACCOUNT_KIND_ICON[a.kind] || "🏦"),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: S.provName }, a.label),
+              h("div", { style: S.provMeta },
+                [t("kind_" + a.kind), a.currency,
+                  accCards.length ? t("cc_n_cards", { count: accCards.length }) : t("cc_no_cards")
+                ].join(" · "))),
+            h("span", { style: { fontWeight: 700, fontSize: 14 } },
+              b ? money(b.net) : money(0))),
+          accCards.map(c => h("div", {
+            key: c.id,
+            style: { ...S.provMeta, marginTop: 4, whiteSpace: "normal" }
+          }, "↳ " + c.label +
+            (c.owner_user_id
+              ? " · " + ((members || []).find(m => m.id === c.owner_user_id) || {}).display_name
+              : " · " + t("cc_card_no_owner")) +
+            (c.wallet_card_name ? " · " + c.wallet_card_name : ""))));
+      }));
+
+  // =====================================================================
+  //  Activity — what arrived, from where, and how well confirmed
+  // =====================================================================
+  const activityPane = () => h("div", null,
+    h("div", { style: S.privacyNote }, t("cc_activity_hint")),
+    h("div", { style: { ...S.namesRow, marginTop: 10, gap: 10 } },
+      ["settled", "notified", "observed", "manual"].map(k => h("span", {
+        key: k,
+        style: { fontSize: 12, color: "var(--muted)" }
+      }, VERIFY_ICON[k] + " " + t("cc_verify_" + k) + " " + mix[k])),
+      mix.unknown > 0 && h("span", { style: { fontSize: 12, color: "var(--muted)" } },
+        "❓ " + t("cc_verify_unknown") + " " + mix.unknown)),
+    !recent.length
+      ? h("div", { style: S.privacyNote, key: "none" }, t("cc_no_imports"))
+      : recent.map(r => {
+        const v = CD.verificationOf(r);
+        const srcs = CD.sourcesOf(r);
+        const mv = CD.movementOf(r);
+        return h("div", {
+          key: r.expense_id,
+          style: { ...S.namesRow, marginTop: 10, fontSize: 13, gap: 8, alignItems: "flex-start" }
+        },
+          h("span", { title: t("cc_movement_" + mv) }, MOVEMENT_ICON[mv]),
+          h("div", { style: { flex: 1, minWidth: 0 } },
+            h("div", {
+              style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
+            }, r.note || catLabel(r.category)),
+            h("div", { style: S.provMeta },
+              [r.spent_on,
+                srcs.length ? srcs.map(s => t("cc_src_" + s) === "cc_src_" + s ? s : t("cc_src_" + s)).join(" + ") : t("cc_src_none"),
+                // A row a person corrected says so: the bank is
+                // authoritative about what it booked, not about what it
+                // meant, and the screen should not imply otherwise.
+                (r.manual_overrides && r.manual_overrides.length) ? t("cc_edited") : null
+              ].filter(Boolean).join(" · "))),
+          h("div", { style: { textAlign: "right" } },
+            h("div", { style: { fontWeight: 600 } },
+              window.Accounts.formatMoney(Number(r.amount_orig), r.currency, CURRENCY_REGISTRY, numLocale())),
+            h("div", { style: { ...S.provMeta, marginTop: 2 } },
+              v ? VERIFY_ICON[v] + " " + t("cc_verify_" + v) : "❓ " + t("cc_verify_unknown"))));
+      }));
+
+  // =====================================================================
+  //  Coverage — which periods a bank has actually told us about
+  // =====================================================================
+  const coveragePane = () => h("div", null,
+    h("div", { style: S.privacyNote }, t("cc_coverage_hint")),
+    !coverageRows.length
+      ? h("div", { style: S.privacyNote }, t("cc_no_statement_accounts"))
+      : coverageRows.map(r => h("div", { key: r.accountId, style: { ...S.provCard, padding: 12 } },
+        h("div", { style: S.provHead },
+          h("span", { style: { fontSize: 18 } }, COVERAGE_STATE_ICON[r.state] || "➖"),
+          h("div", { style: { flex: 1, minWidth: 0 } },
+            h("div", { style: S.provName }, r.label),
+            h("div", { style: S.provMeta }, t("cc_cov_" + r.state))),
+          r.importCount > 0 && h("span", {
+            style: { ...S.provPill, background: "var(--bg)", color: "var(--muted)" }
+          }, t("cc_n_imports", { count: r.importCount }))),
+        r.state === "never_imported"
+          ? h("div", { style: { ...S.privacyNote, marginTop: 8 } }, t("cc_never_imported_hint"))
+          : h(React.Fragment, null,
+            factRow(r.accountId + "-last", t("cc_last_period"),
+              r.lastPeriodStart === r.lastPeriodEnd
+                ? String(r.lastPeriodEnd)
+                : r.lastPeriodStart + " → " + r.lastPeriodEnd),
+            factRow(r.accountId + "-cov", t("cc_covered_through"), String(r.coveredTo)),
+            factRow(r.accountId + "-when", t("cc_imported"),
+              r.lastImportedAt ? timeAgo(r.lastImportedAt) : t("cc_never")),
+            // Said plainly: a CSV cannot claim "and there was nothing else
+            // that week", so coverage from one is a weaker statement.
+            h("div", { style: { ...S.privacyNote, marginTop: 6 } },
+              t(r.periodStated ? "cc_period_stated" : "cc_period_inferred"))),
+        r.gaps.map((g, i) => h("div", {
+          key: i,
+          style: { ...S.namesRow, marginTop: 6, fontSize: 12, color: "var(--danger)" }
+        }, h("span", null, "🕳️"), h("span", { style: { flex: 1 } },
+          t("cc_gap", { from: g.gap_start, to: g.gap_end, days: g.gap_days })))))),
+
+    // The upload sits next to the holes it fills. Putting it on another
+    // screen would mean seeing a gap and then going to look for the control
+    // that closes it.
+    h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("cc_upload")),
+    h(StatementImport, {
+      accounts: accounts || [],
+      showToast,
+      onChanged: () => { load(); if (onChanged) onChanged(); }
+    })
+  );
+
+  // =====================================================================
+  //  Checks — everything that wants a person, and nothing that does not
+  // =====================================================================
+  const checksPane = () => h("div", null,
+    h("h3", { style: S.fieldLabel }, t("cc_review_queue")),
+    h(ReviewQueue, {
+      hhId,
+      user,
+      accounts: accounts || [],
+      expenses: expenses || [],
+      rateMap: rateMap || {},
+      showToast,
+      onChanged: () => { load(); if (onChanged) onChanged(); }
+    }),
+
+    h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("cc_unconfirmed")),
+    h("div", { style: S.privacyNote }, t("cc_unconfirmed_hint")),
+    !unconfirmed.length
+      ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("cc_unconfirmed_none"))
+      : unconfirmed.map(r => h("div", {
+        key: r.event_id,
+        style: { ...S.namesRow, marginTop: 8, fontSize: 13, gap: 8 }
+      }, h("span", null, "🔍"),
+        h("div", { style: { flex: 1, minWidth: 0 } },
+          h("div", {
+            style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
+          }, r.merchant_raw || t("cc_no_merchant")),
+          h("div", { style: S.provMeta },
+            String(r.occurred_at).slice(0, 10) + " · " +
+            (t("cc_src_" + r.source) === "cc_src_" + r.source ? r.source : t("cc_src_" + r.source)) +
+            " · " + accountLabel(accounts, r.account_id))),
+        h("span", { style: { fontWeight: 600 } },
+          window.Accounts.formatMoney(Number(r.amount_value), r.amount_currency, CURRENCY_REGISTRY, numLocale())))),
+
+    h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("cc_duplicates")),
+    h("div", { style: S.privacyNote }, t("cc_duplicates_hint")),
+    !dupes.length
+      ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("cc_duplicates_none"))
+      : dupes.slice().sort((a, b) => Number(b.same_merchant) - Number(a.same_merchant))
+        .map(r => h("div", {
+          key: r.expense_a + r.expense_b,
+          style: { ...S.provCard, padding: 10 }
+        },
+          h("div", { style: { ...S.namesRow, fontSize: 13, gap: 8 } },
+            h("span", null, r.same_merchant ? "⚠️" : "❔"),
+            h("span", { style: { flex: 1, minWidth: 0 } },
+              window.Accounts.formatMoney(Number(r.amount_orig), r.currency, CURRENCY_REGISTRY, numLocale()) +
+              " · " + accountLabel(accounts, r.account_id))),
+          h("div", { style: { ...S.provMeta, whiteSpace: "normal" } },
+            t("cc_dup_detail", {
+              a: r.spent_on_a,
+              b: r.spent_on_b,
+              pa: t("cc_src_" + r.provenance_a) === "cc_src_" + r.provenance_a ? r.provenance_a : t("cc_src_" + r.provenance_a),
+              pb: t("cc_src_" + r.provenance_b) === "cc_src_" + r.provenance_b ? r.provenance_b : t("cc_src_" + r.provenance_b)
+            })))),
+
+    h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("cc_email_outcomes")),
+    h(ImportHealth, { hhId })
+  );
+
+  // =====================================================================
+  //  Connect — the setup, in the same place as the monitoring
+  // =====================================================================
+  const connectPane = () => h("div", null,
+    h("div", { style: S.privacyNote }, t("cc_connect_hint")),
+    h("h3", { style: { ...S.fieldLabel, marginTop: 16 } }, t("sec_email_import")),
+    h(GmailImportSettings, { user, showToast }),
+    h("h3", { style: { ...S.fieldLabel, marginTop: 26 } }, t("sec_apple_pay")),
+    h(ApplePaySettings, {
+      user,
+      cards: cards || [],
+      accounts: accounts || [],
+      showToast
+    })
+  );
+
+  // =====================================================================
+  //  Breakdown
+  // =====================================================================
+  const bucketList = (title, buckets, labelOf, limit) => h("div", null,
+    h("h3", { style: { ...S.fieldLabel, marginTop: 18 } }, title),
+    !buckets.length
+      ? h("div", { style: S.privacyNote }, t("cc_nothing_here"))
+      : buckets.slice(0, limit || 12).map((b, i) => {
+        const share = bd.net > 0 ? Math.max(0, b.net) / bd.net * 100 : 0;
+        return h("div", { key: b.key + i, style: { marginTop: 10 } },
+          h("div", { style: { ...S.namesRow, fontSize: 13 } },
+            h("span", { style: { flex: 1, minWidth: 0 } }, labelOf(b)),
+            h("span", { style: { fontWeight: 600 } }, money(b.net))),
+          h("div", { style: S.barTrack },
+            h("div", {
+              style: {
+                width: Math.min(100, share) + "%",
+                height: "100%",
+                background: "var(--green)"
+              }
+            })));
+      }));
+
+  const breakdownPane = () => h("div", null,
+    h("div", { style: S.chipRow },
+      ["month", "d90", "d365", "all"].map(r => h("button", {
+        key: r,
+        style: { ...S.chip, ...(range === r ? S.chipOn : {}) },
+        onClick: () => setRange(r)
+      }, t("cc_range_" + r)))),
+
+    h("div", { style: S.hero },
+      h("div", { style: S.heroLabel }, t("cc_net_spending")),
+      h("div", { style: S.heroAmount }, money(bd.net)),
+      // The five classes, never summed into one figure. A card repayment is
+      // the one that matters: counting it would count the purchases it pays
+      // for a second time.
+      ["spend", "refund", "cashback", "fee", "transfer", "credit"]
+        .filter(k => Math.abs(bd.totals[k]) > 0.004)
+        .map(k => factRow("tot-" + k, MOVEMENT_ICON[k] + " " + t("cc_movement_" + k),
+          money(bd.totals[k]),
+          { color: k === "transfer" ? "var(--muted)" : "var(--ink)" })),
+      h("div", { style: { ...S.privacyNote, marginTop: 10 } },
+        t("cc_transfer_note") +
+        (bd.currencies.length > 1
+          ? " " + t("cc_multi_currency", { list: bd.currencies.join(", "), cur: displayCur })
+          : ""))),
+
+    bucketList(t("cc_by_member"), bd.byMember, b =>
+      b.slot === 0 || b.slot === 1 ? (people[b.slot] || t("cc_member_" + b.slot)) : t("cc_no_member")),
+    bucketList(t("cc_by_account"), bd.byAccount, b => accountLabel(accounts, b.accountId)),
+    bucketList(t("cc_by_method"), bd.byMethod, b =>
+      b.cardId ? cardLabel(cards, b.cardId)
+        : b.accountId ? t("cc_account_direct", { label: accountLabel(accounts, b.accountId) })
+        : t("cc_no_method")),
+    bucketList(t("cc_by_category"), bd.byCategory, b =>
+      b.category ? catLabel(b.category) : t("cc_no_category")),
+
+    // Stated, not hidden. "41 of 120 rows do not say which card" is a fact
+    // about the data; presenting the rest as the whole is not.
+    (bd.unknownCard > 0 || bd.unknownAccount > 0) &&
+      h("div", { style: { ...S.privacyNote, marginTop: 16 } },
+        t("cc_incomplete", {
+          cards: bd.unknownCard,
+          accounts: bd.unknownAccount,
+          total: bd.rowCount
+        }))
+  );
+
+  // =====================================================================
+  //  Recurring — expectations, kept apart from the ledger
+  // =====================================================================
+  //
+  // Everything in this pane is a FORECAST. `Recurrence.outlook()` returns
+  // objects with no `id`, no `amount_eur` and no `spent_on`, so nothing here
+  // can reach a total even by accident; what is rendered is `expectedOn` and
+  // `expectedAmount`, and the screen says so in words as well.
+  const recurringPane = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const active = rules.filter(r => r.status === "active");
+    const upcoming = RC.outlook(active, expenses || [], today, 45);
+    const attention = RC.needsAttention(active, expenses || [], today);
+    // Suggestions are about the PAST: "this happened three times, a month
+    // apart, for the same amount". Only a confirmed rule expects anything.
+    const suggestions = RC.detectRules(expenses || [], {
+      known: rules.map(r => [r.merchant_norm, r.currency, r.account_id || ""].join("|"))
+    });
+
+    const confirm = async s => {
+      setBusyRule(s.key);
+      const { error } = await db.from("recurring_rules").insert({
+        household_id: hhId,
+        account_id: s.account_id,
+        card_id: s.card_id,
+        merchant_norm: s.merchant_norm,
+        label: s.label,
+        currency: s.currency,
+        cadence: s.cadence,
+        anchor_day: s.cadence === "weekly" || s.cadence === "fortnightly" ? null : s.anchor_day,
+        expected_amount: s.expected_amount,
+        previous_amount: s.previous_amount,
+        tolerance_pct: s.tolerance_pct,
+        status: "active",
+        source: "detected",
+        confirmed_by: user.id
+      });
+      setBusyRule(null);
+      if (error) showToast(t("save_failed") + error.message);
+      else { showToast(t("rc_confirmed")); load(); }
+    };
+
+    const dismiss = async s => {
+      setBusyRule(s.key);
+      const { error } = await db.from("recurring_rules").insert({
+        household_id: hhId,
+        account_id: s.account_id,
+        card_id: s.card_id,
+        merchant_norm: s.merchant_norm,
+        label: s.label,
+        currency: s.currency,
+        cadence: s.cadence,
+        anchor_day: s.cadence === "weekly" || s.cadence === "fortnightly" ? null : s.anchor_day,
+        expected_amount: s.expected_amount,
+        tolerance_pct: s.tolerance_pct,
+        // Stored rather than forgotten, precisely so it is never suggested
+        // again. A screen that asks the same question every month is a
+        // screen that gets ignored.
+        status: "dismissed",
+        source: "detected",
+        confirmed_by: user.id
+      });
+      setBusyRule(null);
+      if (error) showToast(t("save_failed") + error.message);
+      else load();
+    };
+
+    const setStatus = async (rule, status) => {
+      setBusyRule(rule.id);
+      const { error } = await db.from("recurring_rules").update({ status }).eq("id", rule.id);
+      setBusyRule(null);
+      if (error) showToast(t("save_failed") + error.message);
+      else load();
+    };
+
+    const amountOf = (value, cur) =>
+      window.Accounts.formatMoney(Number(value), cur, CURRENCY_REGISTRY, numLocale());
+
+    return h("div", null,
+      h("div", { style: S.privacyNote }, t("rc_hint")),
+
+      // ---- what wants a person ----
+      attention.length > 0 && h(React.Fragment, null,
+        h("h3", { style: { ...S.fieldLabel, marginTop: 16 } }, t("rc_attention")),
+        attention.map(s => h("div", {
+          key: "att-" + s.ruleId,
+          style: { ...S.provCard, padding: 12, borderLeft: "3px solid var(--danger)" }
+        },
+          h("div", { style: S.provHead },
+            h("span", { style: { fontSize: 18 } }, RECUR_STATE_ICON[s.state] || "⚠️"),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: S.provName }, s.label),
+              h("div", { style: S.provMeta },
+                s.priceChanged
+                  ? t("rc_price_changed", {
+                    from: amountOf(s.previousAmount, s.currency),
+                    to: amountOf(s.lastAmount, s.currency)
+                  })
+                  : t("rc_missed_detail", {
+                    on: s.nextExpectedOn, days: s.daysLate
+                  })))),
+          h("div", { style: { ...S.privacyNote, marginTop: 6 } },
+            s.priceChanged ? t("rc_price_changed_help") : t("rc_missed_help"))))),
+
+      // ---- the forecast ----
+      h("h3", { style: { ...S.fieldLabel, marginTop: 18 } }, t("rc_upcoming")),
+      h("div", { style: S.privacyNote }, t("rc_upcoming_hint")),
+      !upcoming.length
+        ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("rc_upcoming_none"))
+        : upcoming.map(e => h("div", {
+          key: "up-" + e.ruleId,
+          style: { ...S.namesRow, marginTop: 10, fontSize: 13, gap: 8 }
+        },
+          h("span", null, RECUR_STATE_ICON[e.state] || "📅"),
+          h("div", { style: { flex: 1, minWidth: 0 } },
+            h("div", {
+              style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
+            }, e.label),
+            h("div", { style: S.provMeta },
+              [t("rc_state_" + e.state), e.expectedOn,
+                t("rc_cadence_" + e.cadence)].join(" · "))),
+          h("span", {
+            style: {
+              fontWeight: 600,
+              // Muted, because this has not happened. A forecast rendered in
+              // the same weight as a real amount is a forecast somebody will
+              // read as a charge.
+              color: RECUR_STATE_SEVERITY[e.state] === 2 ? "var(--danger)" : "var(--muted)"
+            }
+          }, "≈ " + amountOf(e.expectedAmount, e.currency)))),
+
+      // ---- confirmed rules ----
+      h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("rc_active")),
+      !active.length
+        ? h("div", { style: S.privacyNote }, t("rc_active_none"))
+        : active.map(r => {
+          const st = RC.ruleStatus(r, expenses || [], today);
+          return h("div", { key: r.id, style: { ...S.provCard, padding: 12 } },
+            h("div", { style: S.provHead },
+              h("span", { style: { fontSize: 18 } }, RECUR_STATE_ICON[st.state] || "📅"),
+              h("div", { style: { flex: 1, minWidth: 0 } },
+                h("div", { style: S.provName }, r.label),
+                h("div", { style: S.provMeta },
+                  [t("rc_cadence_" + r.cadence),
+                    amountOf(r.expected_amount, r.currency),
+                    accountLabel(accounts, r.account_id)].join(" · "))),
+              h("span", {
+                style: {
+                  ...S.provPill,
+                  background: "var(--bg)",
+                  color: RECUR_STATE_SEVERITY[st.state] === 2 ? "var(--danger)" : "var(--muted)"
+                }
+              }, t("rc_state_" + st.state))),
+            factRow(r.id + "-last", t("rc_last_charge"),
+              st.lastSeenOn || t("cc_never")),
+            factRow(r.id + "-next", t("rc_next_expected"),
+              st.nextExpectedOn || "—"),
+            h("div", { style: { ...S.namesRow, marginTop: 8, gap: 8 } },
+              h("button", {
+                style: S.miniBtn,
+                disabled: busyRule === r.id,
+                onClick: () => setStatus(r, "ended")
+              }, t("rc_mark_ended")),
+              h("button", {
+                style: S.miniBtn,
+                disabled: busyRule === r.id,
+                onClick: () => setStatus(r, "dismissed")
+              }, t("rc_stop_tracking"))));
+        }),
+
+      // ---- suggestions ----
+      h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("rc_suggested")),
+      h("div", { style: S.privacyNote }, t("rc_suggested_hint")),
+      !suggestions.length
+        ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("rc_suggested_none"))
+        : suggestions.map(s => h("div", { key: s.key, style: { ...S.provCard, padding: 12 } },
+          h("div", { style: S.provHead },
+            h("span", { style: { fontSize: 18 } }, "🔁"),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: S.provName }, s.label),
+              h("div", { style: S.provMeta },
+                t("rc_seen_times", {
+                  count: s.occurrences,
+                  cadence: t("rc_cadence_" + s.cadence),
+                  amount: amountOf(s.expected_amount, s.currency)
+                })))),
+          s.price_changed && h("div", { style: { ...S.privacyNote, marginTop: 6 } },
+            t("rc_price_changed", {
+              from: amountOf(s.previous_amount, s.currency),
+              to: amountOf(s.expected_amount, s.currency)
+            })),
+          factRow(s.key + "-span", t("rc_between"),
+            s.first_seen_on + " → " + s.last_seen_on),
+          h("div", { style: { ...S.namesRow, marginTop: 10, gap: 8 } },
+            h("button", {
+              style: { ...S.miniBtn, borderColor: "var(--green)", color: "var(--green)" },
+              disabled: busyRule === s.key,
+              onClick: () => confirm(s)
+            }, t("rc_confirm")),
+            h("button", {
+              style: S.miniBtn,
+              disabled: busyRule === s.key,
+              onClick: () => dismiss(s)
+            }, t("rc_not_a_subscription"))))));
+  };
+
+  return h("div", null,
+    h("h2", { style: S.pageTitle }, t("cc_title")),
+    h("div", { style: S.chipRow },
+      paneBtn("status", t("cc_pane_status"), problems || null),
+      paneBtn("activity", t("cc_pane_activity")),
+      paneBtn("coverage", t("cc_pane_coverage"), gaps.length || null),
+      paneBtn("checks", t("cc_pane_checks"), attention || null),
+      paneBtn("recurring", t("cc_pane_recurring"), recurringAttention || null),
+      paneBtn("breakdown", t("cc_pane_breakdown")),
+      paneBtn("connect", t("cc_pane_connect"))),
+    h("div", { style: { ...S.namesRow, marginTop: 4, justifyContent: "flex-end" } },
+      h("button", { style: S.linkBtn, onClick: load, disabled: loading },
+        loading ? t("cc_loading") : t("refresh"))),
+    pane === "status" && statusPane(),
+    pane === "activity" && activityPane(),
+    pane === "coverage" && coveragePane(),
+    pane === "checks" && checksPane(),
+    pane === "recurring" && recurringPane(),
+    pane === "breakdown" && breakdownPane(),
+    pane === "connect" && connectPane());
+}
 
 // A chip row that fits a phone: wraps instead of squeezing, and the labels
 // come from i18n so "Shared" and the kinds translate.
@@ -6460,7 +7241,12 @@ const S = {
   },
   chipOn: {
     background: "var(--green)",
-    borderColor: "var(--green)",
+    // The `border` shorthand, not borderColor. S.chip sets the shorthand, and
+    // React warns on every rerender that swaps between the two forms for the
+    // same value -- which is every click on a chip row. A console full of
+    // warnings is one where a real error is never noticed. Same reasoning as
+    // S.iconBtn's toggle.
+    border: "1px solid var(--green)",
     color: "var(--on-accent)"
   },
   dayLabel: {

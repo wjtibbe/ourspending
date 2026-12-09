@@ -65,10 +65,41 @@ export type StatementTransaction = {
   typeCode: string | null;
 };
 
+/**
+ * The span a statement covers.
+ *
+ * `source` is the part that matters, and it is why this is not just two
+ * dates. A CAMT.053 or MT940 file STATES its period in its own header, so
+ * "nothing happened that week" is something the bank said. A CSV states
+ * nothing: the only period it can honestly claim is the span of the rows it
+ * happens to contain, which says nothing about what is missing from either
+ * end. Coverage built on an inferred period is a weaker claim, and the
+ * dashboard says which of the two it has rather than presenting them as
+ * equal.
+ */
+export type StatementPeriod = {
+  start: string;
+  end: string;
+  source: "stated" | "inferred";
+};
+
 export type ParseResult =
   | { ok: true; format: StatementFormat; transactions: StatementTransaction[];
-      account: { iban: string | null; currency: string | null } }
+      account: { iban: string | null; currency: string | null };
+      period: StatementPeriod | null }
   | { ok: false; format: StatementFormat; reason: string; detail: string };
+
+/**
+ * The span of the booking dates actually present. Used only when the file
+ * states no period of its own.
+ */
+export function inferPeriod(
+  transactions: StatementTransaction[],
+): StatementPeriod | null {
+  const days = transactions.map((t) => t.bookedOn).filter(Boolean).sort();
+  if (!days.length) return null;
+  return { start: days[0], end: days[days.length - 1], source: "inferred" };
+}
 
 // ---------------------------------------------------------------------------
 // Format detection
@@ -282,6 +313,19 @@ export function parseCamt053(xml: string): ParseResult {
   const iban = textOf(findOne(acct, "IBAN"));
   const acctCurrency = textOf(findOne(acct, "Ccy"));
 
+  // The statement's own declared period: ISO 20022 `FrToDt`, with either
+  // date-times or plain dates inside it. When the bank states it, coverage
+  // rests on the bank's word rather than on which rows happened to be in the
+  // file -- which is the difference between "that week was quiet" and "we
+  // have no idea about that week".
+  const frTo = findOne(stmt, "FrToDt");
+  const statedFrom = parseStatementDate(
+    textOf(findOne(frTo, "FrDtTm")) ?? textOf(findOne(frTo, "FrDt")),
+  );
+  const statedTo = parseStatementDate(
+    textOf(findOne(frTo, "ToDtTm")) ?? textOf(findOne(frTo, "ToDt")),
+  );
+
   const transactions: StatementTransaction[] = [];
   for (const entry of findAll(stmt, "Ntry")) {
     const amtNode = findOne(entry, "Amt");
@@ -346,6 +390,12 @@ export function parseCamt053(xml: string): ParseResult {
   return {
     ok: true, format: "camt053", transactions,
     account: { iban, currency: acctCurrency ? acctCurrency.toUpperCase() : null },
+    // Both ends must be stated for the period to count as stated. Half a
+    // declared period is not one, and filling the other half in from the
+    // rows would present a guess under the bank's name.
+    period: statedFrom && statedTo && statedTo >= statedFrom
+      ? { start: statedFrom, end: statedTo, source: "stated" }
+      : inferPeriod(transactions),
   };
 }
 
@@ -386,6 +436,21 @@ export function parseMt940(text: string): ParseResult {
   const iban = accountField ? (accountField.value.trim().split(/\s+/)[0] || null) : null;
   const opening = fields.find((f) => f.tag === "60F" || f.tag === "60M");
   const currency = opening ? (opening.value.trim().match(/^[CD]\d{6}([A-Z]{3})/)?.[1] ?? null) : null;
+
+  // :60F:/:62F: are the opening and closing balances, and each carries the
+  // date it was struck -- which is the statement's own declared period.
+  // `C231201EUR1234,56` -> 2023-12-01. Read from the balance fields rather
+  // than from the entries, because that is what makes "nothing happened that
+  // week" the bank's statement rather than our inference.
+  const closing = fields.find((f) => f.tag === "62F" || f.tag === "62M");
+  const balanceDate = (f: { value: string } | undefined) => {
+    if (!f) return null;
+    const m = f.value.trim().match(/^[CD](\d{6})[A-Z]{3}/);
+    if (!m) return null;
+    return `${2000 + Number(m[1].slice(0, 2))}-${m[1].slice(2, 4)}-${m[1].slice(4, 6)}`;
+  };
+  const statedFrom = balanceDate(opening);
+  const statedTo = balanceDate(closing);
 
   const transactions: StatementTransaction[] = [];
   for (let i = 0; i < fields.length; i++) {
@@ -434,7 +499,12 @@ export function parseMt940(text: string): ParseResult {
   if (!transactions.length) {
     return { ok: false, format: "mt940", reason: "no_transactions", detail: "no_parsable_61" };
   }
-  return { ok: true, format: "mt940", transactions, account: { iban, currency } };
+  return {
+    ok: true, format: "mt940", transactions, account: { iban, currency },
+    period: statedFrom && statedTo && statedTo >= statedFrom
+      ? { start: statedFrom, end: statedTo, source: "stated" }
+      : inferPeriod(transactions),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +668,10 @@ export function applyMapping(
   return {
     ok: true, format: "delimited", transactions,
     account: { iban: null, currency: fallbackCurrency },
+    // Always inferred. A CSV has no header that says what it covers, so the
+    // only honest claim is the span of the rows in it -- and that says
+    // nothing about what is missing from either end.
+    period: inferPeriod(transactions),
   };
 }
 

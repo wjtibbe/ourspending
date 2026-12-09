@@ -380,17 +380,22 @@ did not arrive, and reconcile subscriptions against their expected amount.
 
 **Dependencies.** Phases 2, 5 — needs reliable settled history to learn from.
 
-**Database changes.** `recurring_rules(id, household_id, payment_method_id,
-merchant_pattern, expected_amount, currency, cadence, next_expected_on, active)`.
+**Database changes.** As built: `recurring_rules` only, and it holds no
+`next_expected_on` — the next date is derived from the last real charge, so a
+stored one could only ever be stale.
 
-**Files affected.** `_shared/recurrence.ts` (new, pure), `app.js`, new migration.
+**Files affected.** `recurrence.js` (new, pure, shared by the browser and the
+tests rather than an Edge Function module: every part of this phase runs in
+the browser), `app.js`, `i18n.js`, one migration.
 
 **Acceptance criteria.** A monthly subscription is detected after three
 occurrences; a missed charge is flagged; a price change is surfaced rather than
 silently accepted.
 
-**Required tests.** Detection across cadences; false-positive resistance on
-irregular spending; price-change detection.
+**Required tests.** `tests/recurrence.test.js` for the cadences, the
+false-positive refusals, price-change detection and the proof that a forecast
+cannot reach a total; `tests/recurrence-schema.test.js` for the table and for
+the absence of anything that could write an expense.
 
 **Migration & rollback.** Additive, advisory only — no expense is created
 automatically from a rule.
@@ -407,19 +412,28 @@ rate.
 
 **Dependencies.** All previous phases.
 
-**Database changes.** None — read-only views over existing tables.
+**Database changes.** As built: one small table (`statement_imports`), one
+column (`expenses.card_id`) and five read-only views. The plan said "none",
+and the table is the deviation — see "Phase 7 progress" for why coverage
+cannot be derived from the transactions themselves.
 
-**Files affected.** `app.js`, `sync-health.js` (extend to multi-source),
-`i18n.js`, possibly one SQL view migration.
+**Files affected.** `app.js`, `control-dashboard.js` (new; `sync-health.js`
+is delegated to rather than extended, so there is one ladder and not two),
+`i18n.js`, one migration.
 
 **Acceptance criteria.** Every source's health visible in one place; the review
 queue is actionable (approve/merge/discard); consistent with the existing design
 system; works on mobile.
 
-**Required tests.** Extended `sync-health.test.js` for multi-source states;
-review-queue state transitions.
+**Required tests.** `tests/control-dashboard.test.js` for the verdicts and the
+breakdown, `tests/control-dashboard-schema.test.js` for the table's policies
+and the five views.
 
 **Model.** Sonnet.
+
+> **Order note.** Built before Phase 6, at the owner's instruction
+> (2026-12-09): a central place to operate and monitor the system before
+> adding another kind of transaction to it.
 
 ---
 
@@ -456,6 +470,8 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 3 | **COMPLETE** | 2026-12-09 | **1791 passed, 0 failed** (+162) | Wise/Gmail on the engine, four new templates read from real mail, the review-queue screen, import health, dynamic rate pairs. Still OFF. New: `tests/wise-phase3-templates.test.ts`, `tests/phase3-import-paths.test.ts`. See "Phase 3 progress" |
 | 4 | **COMPLETE** pending real-device tests | 2026-12-09 | **1929 passed, 0 failed** (+138) | Apple Pay webhook, per-person revocable tokens, Wallet-card mapping, in-app setup guide and health. Plus the four Phase-3 follow-up decisions. New: `tests/apple-pay.test.ts`, `APPLE_PAY_SETUP.md`. See "Phase 4 progress" |
 | 5 | **COMPLETE** for the published formats; 4 provider CSVs need real samples | 2026-12-09 | **2077 passed, 0 failed** (+148) | CAMT.053 and MT940 from their specifications, a generic delimited reader with a confirmed mapping, preview-then-commit with new/matched/duplicate/review counts, no raw file retained. New: `tests/statement-parsing.test.ts`, `tests/statement-import.test.ts`, `STATEMENT_FORMATS.md`, `ACTIVATION.md`. See "Phase 5 progress" |
+| 7 | **COMPLETE** | 2026-12-09 | **2266 passed, 0 failed** (+189) | The control centre: integration health, activity with source and verification, statement coverage and gaps, unconfirmed transactions, possible duplicates, spending breakdown. `statement_imports` plus five read-only views, `expenses.card_id`. New: `tests/control-dashboard.test.js`, `tests/control-dashboard-schema.test.js`, `control-dashboard.js`. **Taken before Phase 6 at the owner's instruction.** See "Phase 7 progress" |
+| 6 | **COMPLETE** | 2026-12-09 | **2383 passed, 0 failed** (+117) | Recurring payments and subscriptions. Detection after three occurrences at one cadence and one price, a forecast that is structurally not an expense, missed charges and price rises surfaced. `recurring_rules` only. New: `tests/recurrence.test.js`, `tests/recurrence-schema.test.js`, `recurrence.js` |
 
 ### Phase 1 progress
 
@@ -535,6 +551,139 @@ receive it. Until that move happens, adding a currency is one INSERT for
 everything except its exchange rate, which still needs the pair in
 `households`. Phase 2 touches that write path anyway, which is where this
 belongs.
+
+### Phase 6 progress
+
+**An expectation is not an expense, and that is enforced by shape rather than
+by discipline.** Netflix will probably charge €13.99 on the 4th; that is a
+forecast, not money that has left an account. There is therefore no table of
+expected payments, no trigger that materialises one, and no function that
+turns a rule into a ledger row. The forecast is computed in `recurrence.js`
+at read time, and the objects it returns deliberately have no `id`, no
+`amount_eur` and no `spent_on` — so anything that totals expenses reads
+nothing from them. A test runs a list of forecasts through `netTotalEUR`,
+the app's own totalling function, and asserts zero; another asserts that
+concatenating forecasts onto real expenses leaves the total unchanged.
+"Without double counting" is not a rule anyone has to remember.
+
+`tests/recurrence-schema.test.js` turns the migration's "advisory only" from
+prose into a fact: it enumerates the table's triggers, searches every
+recurrence-named function for a write to `public.expenses`, checks that no
+table of expected payments exists, and ends by asserting the expenses table
+is still empty after a file full of rule changes.
+
+**Detection is a claim about the past; only a person's confirmation makes it
+a claim about the future.** A pattern needs three occurrences, one consistent
+cadence across every gap, and a stable amount. A detected pattern appears as
+a *suggestion*; it expects nothing, and nothing can go missing, until
+someone confirms it. A guess that raises an alarm is worse than no guess.
+
+**The refusals are the feature.** Weekly groceries at the same shop are
+regular as clockwork and are not a subscription, because the amounts wander.
+Nor is a repeated amount at no particular interval, nor a run with one
+irregular gap in it, nor two charges on the same day. And a credit-card bill
+is excluded on principle: its amount is whatever happened to be spent, so an
+"expected amount" for it would be a figure nobody can justify — exactly what
+the control centre was built not to show.
+
+**Month arithmetic is done in months.** A subscription billed on the 31st is
+billed on the 28th in February and on the 31st **again** in March. `setMonth`
+gives 2 March, and a rule that drifts a day each cycle ends up expecting a
+charge in the wrong month and crying wolf when it does not come.
+
+**A price rise is surfaced, not absorbed.** A run of 9.99 followed by a run
+of 13.99 is still one subscription; the expected amount becomes the new
+price and the old one is kept, so the change can be named ("9.99 → 13.99")
+rather than merely flagged. A rise absorbed in silence is the commonest way
+a subscription costs more than anyone realises.
+
+**And a cancelled subscription stops being a problem.** Three silent periods
+and it reads as `ended` rather than `missed`. Deliberately generous at both
+ends: one or two missed charges is the moment the warning is useful — an
+expired card, a failed payment — and a list of real problems that never
+empties is a list nobody reads.
+
+**Deviation from the plan.** The roadmap put the logic in
+`_shared/recurrence.ts`, an Edge Function module. It is `recurrence.js`
+instead, a classic script shared by the browser and Node, because every part
+of this phase runs in the browser against data the app already holds. No
+cron, no function, no server work — and the same file the UI uses is the one
+the tests drive.
+
+### Phase 7 progress
+
+**Order changed.** Phase 7 was taken before Phase 6 at the owner's
+instruction: a central place to operate and monitor the system is worth more
+than another source of transactions, and recurring expenses will be easier to
+judge once their actual arrivals are visible.
+
+**One screen, reached from the header.** Six panes — Status, Activity,
+Coverage, Checks, Breakdown, Connect. The everyday spending screens are
+untouched; this is deliberately a separate destination rather than a sixth
+item in the tab bar competing with Add and Overview.
+
+The imports, statements, Apple Pay and email sections **moved out of
+Settings** into it. Operating the imports and monitoring them are the same
+job, and splitting them across two screens meant seeing a problem on one and
+going to look for the control on the other. The statement upload now sits
+directly under the list of coverage gaps it fills. Settings keeps what an
+everyday settings page is for: who you are, your accounts and cards,
+categories and rates.
+
+**Nothing on this screen is invented.** Every verdict comes from
+`control-dashboard.js`, which is pure and unit-tested, or from a view. Where
+a fact is missing it is RENDERED as missing — `not_configured`,
+`never_used`, `cannot tell`, "no source recorded" — and never falls back to
+the reassuring answer. A dashboard that shows green because it has no data is
+worse than no dashboard: it is a reason not to look. A failed read says which
+panel failed, so an empty panel is never mistaken for an all-clear.
+
+**One ladder per question.** Gmail's health ladder already existed in
+`sync-health.js` and Apple Pay's in the `apple_pay_health` view, both tested.
+The module delegates to each and only renames the states onto a shared
+vocabulary; a test runs every input through both paths to prove they cannot
+drift. The only ladder defined in Phase 7 is the statement one, because
+nothing else defines it — and statements have no schedule, so there is no
+"late", only "a cycle has certainly closed and nothing was uploaded" at 45
+days.
+
+**`statement_imports` was built after all,** reversing the Phase 5 decision,
+because Phase 7 gave it a job nothing else can do: "imported and empty"
+cannot be told apart from "never imported" by looking at transactions. The
+min/max of the lines that arrived understates coverage at both ends, and a
+quiet month looks identical to a month nobody checked. It stays small — no
+filename (bank exports are named after the account, so storing one would
+write an IBAN into a row that exists only to hold a date range), no contents.
+No UPDATE policy: a period either was imported or was not. DELETE is allowed,
+because a misread period would otherwise claim forever that a month had been
+checked.
+
+Statement parsing now also reports **who said so**: CAMT.053's `FrToDt` and
+MT940's `:60F:`/`:62F:` balance dates are the file's own declared period,
+while a CSV can only offer the span of its rows. Coverage from an inferred
+period is the weaker claim and the screen says which it has.
+
+**`expenses.card_id` was added** so "spending by payment method" is real
+rather than partial. `transaction_events` has carried the card since Phase 2;
+it simply never reached the ledger row the app reads. A trigger refuses a
+card belonging to a different account — without it, a Wallet name matching
+the wrong card would attribute spending to the wrong person's card and nobody
+would notice — and the column joins those a person's edit is remembered for.
+
+**Two things are surfaced and neither acts.** *Unconfirmed transactions* are
+provisional observations inside a period a statement covers that no settled
+event confirmed; the last three days of a covered period are excluded because
+banks book late, and anything already in the review queue is left out rather
+than listed twice. *Possible duplicates* require DIFFERENT provenance — one
+typed, one imported — because two rows of the same provenance are not
+evidence of anything: identical purchases are real, and §2.4 forbids merging
+them. On today's data that rule makes the view silent, which is the point: a
+duplicate list that cries wolf on launch is never opened again.
+
+**Five classes of money, never summed.** Spending, refunds, cashback, fees and
+transfers are kept apart, with a sixth honest class — `credit` — for money
+back whose kind nothing recorded. Calling that a refund or cashback would be
+a guess, and a guess here moves a number on a dashboard.
 
 ### Phase 5 progress
 

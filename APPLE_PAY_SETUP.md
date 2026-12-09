@@ -66,7 +66,7 @@ ambiguous.
 
 ## Setting it up on the phone
 
-**Settings → Apple Pay** in OurSpending shows these steps on the device
+**📡 (header) → Connect → Apple Pay** in OurSpending shows these steps on the device
 itself, with the URL and body ready to copy. Do it there rather than from
 this file — typing a 64-character token by hand is how setup goes wrong.
 
@@ -136,7 +136,7 @@ completes an unfinished import rather than creating a second expense.
 
 ## Health
 
-**Settings → Apple Pay** shows one of:
+**📡 → Connect → Apple Pay** shows one of:
 
 | State | Means |
 |---|---|

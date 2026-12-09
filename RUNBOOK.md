@@ -343,7 +343,7 @@ exist, because an account is what an imported payment is attributed to.
       Wallet name**.
 
 Two sanity checks once done: each credit card shows "↳ Paid off from …" under
-its name, and Settings → Apple Pay lists the Wallet names it can recognise.
+its name, and 📡 → Connect → Apple Pay lists the Wallet names it can recognise.
 
 ### B. Switch the reconciliation engine on (dashboard, 2 minutes)
 
@@ -357,7 +357,7 @@ Rollback is deleting that secret and redeploying. Nothing to migrate back.
 
 ### C. Apple Pay, per phone (phone, 5 minutes each)
 
-- [ ] **Settings → Apple Pay → Set up Apple Pay on this phone.** Copy the
+- [ ] **📡 → Connect → Apple Pay → Set up Apple Pay on this phone.** Copy the
       token — it is shown once.
 - [ ] Build the Shortcut automation with the five steps the screen shows.
 - [ ] **Test the connection** from the app while the token is on screen.
@@ -369,7 +369,7 @@ Full detail, and the real-device checklist, in **APPLE_PAY_SETUP.md**.
 ### D. Optional
 
 - [ ] Add a currency and its rate if you start holding one — **step 11**.
-- [ ] Glance at **Settings → Imports** once a week — **step 12**.
+- [ ] Glance at **📡 → Checks** once a week — **step 12**.
 
 ---
 
@@ -403,7 +403,7 @@ historical transaction is touched.
    needs a `cash` account to move money into, and a credit card needs to name
    the account that settles it. Without them the import still works; the
    withdrawal simply records no counterpart.
-2. **Check the review queue is reachable**: Settings → Imports. It should say
+2. **Check the review queue is reachable**: 📡 → Checks. It should say
    nothing needs your attention.
 3. **Write down today's total.** The next step compares against it.
 
@@ -481,7 +481,7 @@ select e.id, e.spent_on, e.note, e.amount_eur, e.is_transfer
 ### If the queue fills up
 
 A row in `transaction_review_queue` is an observation the engine would not
-guess about. Settings → Imports shows each with its reason and, where there
+guess about. 📡 → Checks shows each with its reason and, where there
 is one, the transaction it might be. `review_reason` says why:
 
 | reason | meaning | what to do |
@@ -523,7 +523,7 @@ currency.
 
 ## Step 12 — checking the import is healthy
 
-Settings → Imports lists what the email import did with every message,
+📡 → Checks lists what the email import did with every message,
 grouped by outcome, with the newsletters marked as not needing attention. The
 same thing in SQL:
 
@@ -548,4 +548,4 @@ select status, detail, message_count, actionable, last_seen
 * No message bodies left past expiry (the count in step 6b is 0)
 * If there was an outage: nothing missing from the gap — step 9
 * The reconciliation engine is deployed and OFF unless you turned it on — step 10
-* Settings → Imports shows no actionable warnings — step 12
+* 📡 → Checks shows no actionable warnings — step 12

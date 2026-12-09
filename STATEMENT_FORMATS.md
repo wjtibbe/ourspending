@@ -71,6 +71,12 @@ amounts in the real structure.
 
 ---
 
+## Where the upload is
+
+**📡 (header) → Coverage.** It sits directly under the list of periods no
+statement has covered, so the gap and the control that closes it are on the
+same screen.
+
 ## The two things worth knowing before uploading
 
 **Overlapping periods are normal.** Statements routinely repeat the previous
@@ -83,6 +89,13 @@ parsed in memory, and never written to storage, a table or a log. The preview
 hands back the normalised transactions; confirming sends those back, so what
 gets written is exactly what you approved, not a re-parse of something you
 never saw.
+
+What *is* recorded, since Phase 7, is a single row saying which account was
+imported, which period it covered, and how many lines did what — no filename,
+no contents. That exists so the Coverage screen can tell "imported and
+happened to be empty" apart from "never imported", which no transaction can
+express. CAMT.053 and MT940 state their own period in their headers; a CSV
+cannot, so its coverage is the span of its rows and the screen says so.
 
 ---
 
