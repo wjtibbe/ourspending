@@ -107,10 +107,26 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
+      # PINNED, not `latest`. Two deploys failed on 2026-12-09 because the
+      # 3.x line made `db push` and `functions deploy` interactive, so a
+      # workflow that had worked for months started waiting for a keypress
+      # that never came. `latest` means the deploy's behaviour can change
+      # without a commit; a version here means it changes when we say so.
+      #
+      # 3.5.0 was released 2026-12-01 and is the newest stable release, so it
+      # is the version `latest` resolved to on the three successful deploys
+      # since (f8ac4a4, 3d55b4d, 307041d) -- i.e. this pins what is already
+      # running, it does not move it. The step below records the version in
+      # the log so the next bump is read off a run rather than derived.
+      #
+      # To bump: raise this, watch the dry-run step, and expect new prompts.
       - name: Install Supabase CLI
         uses: supabase/setup-cli@v1
         with:
-          version: latest
+          version: 3.5.0
+
+      - name: Record CLI version
+        run: supabase --version
 
       # Non-interactive: the CLI reads SUPABASE_ACCESS_TOKEN and
       # SUPABASE_DB_PASSWORD from the environment, so there is no

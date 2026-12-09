@@ -13,6 +13,8 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/gmail-discovery.test.ts
     node --experimental-strip-types tests/wise-templates.test.ts
     node --experimental-strip-types tests/transaction-time.test.ts
+    node --experimental-strip-types tests/reconciliation.test.ts
+    node --experimental-strip-types tests/reconcile-import.test.ts
     node tests/expense-display.test.js
     node tests/accounts.test.js
     node tests/i18n.test.js
@@ -20,6 +22,7 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node tests/retention-jobs.test.js
     node tests/migration-replay.test.js     # needs PostgreSQL — see below
     node tests/accounts-backfill.test.js    # needs PostgreSQL — see below
+    node tests/reconciliation-schema.test.js # needs PostgreSQL — see below
 
 `categories.test.ts` covers the mapping layer: multilingual aliases, MCC codes,
 resolution priority, deactivated household categories, and the guarantee that
@@ -369,6 +372,51 @@ value the source can produce: the account and card kinds come from
 `accounts.js`'s own lists, and the error keys from the `errors.x = "y"`
 assignments inside `validateAccount`/`validateCard`. Adding a validation code
 without translating it fails here.
+
+`reconciliation.test.ts` is the heaviest file here, and the two errors it
+exists to prevent pull in opposite directions. **One** purchase seen by three
+sources must become **one** expense — fail that and every total is inflated.
+**Two** identical purchases must stay **two** expenses — fail that and the
+ledger quietly loses money, which is worse, because nothing on screen looks
+wrong. Two coffees bought a minute apart at the same café for the same amount
+are the case that decides the design: the cross-source matching layer is
+restricted to OTHER sources precisely because two identical events from one
+source are two purchases, and that source already said so by giving them
+distinct ids.
+
+It asserts ordering independence by running every permutation of the inputs
+through the same simulator and requiring an identical ledger — 6 orders for a
+three-source purchase, 24 for the two-taps-two-emails case. A reconciliation
+that depends on the order rows came back from the database is not
+reconciliation; it is a race. It also pins the confidence ladder (a
+notification must never reopen a settled row), the per-source fingerprint
+policy of ROADMAP §2.4, transfer classification, the fuzzy layer going to
+review rather than to a merge, and household isolation on every matching
+layer including `external_ref`.
+
+`reconcile-import.test.ts` covers the half that touches the database, against
+a fake PostgREST that is deliberately strict about two real failure modes: it
+enforces the `(source, source_event_id)` unique index, so the race it exists
+to lose can actually be driven, and it rejects an unknown column on insert the
+way PostgREST does. The case worth reading is crash recovery: the event row is
+written BEFORE the expense, unlinked, so a crash between the two leaves
+evidence the next attempt recognises as its own unfinished work and finishes —
+rather than skipping the import (money lost) or repeating it (money doubled).
+Resuming someone else's half-written event would double it too, so an unlinked
+event is only adopted once it is older than `resumeAfterMinutes`, unless the
+caller holds a per-observation lock and says so. The email importer does, via
+its ledger claim.
+
+`reconciliation-schema.test.js` covers what only PostgreSQL can promise: that
+source-level idempotency is a unique index rather than a hopeful check, that
+an event can never point at another household's expense (a foreign key cannot
+express that, so it is a trigger, and an untested trigger is a comment), and
+that `expenses.manual_overrides` is appended for a person's edit and NOT for
+the importer's. It switches roles with `set role` to prove that distinction,
+which is the entire mechanism behind "manual corrections are preserved". The
+shim gives `service_role` BYPASSRLS to match production, verified against the
+live project — without it the importer would look more restricted locally than
+it is live, and a policy gap would pass here and fail there.
 
 `retention-jobs.test.js` reads SQL rather than running it, the same way
 `transaction-time.test.ts` asserts the hourly cron contract — there is no

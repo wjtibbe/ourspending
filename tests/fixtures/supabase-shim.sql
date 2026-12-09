@@ -18,6 +18,16 @@ begin
   if not exists (select 1 from pg_roles where rolname = 'service_role') then
     create role service_role nologin;
   end if;
+  -- service_role bypasses RLS in a real Supabase project (verified against
+  -- production, 2026-12-09: pg_roles.rolbypassrls is true for service_role
+  -- and postgres, false for anon and authenticated). Without this the shim
+  -- would make the importer look MORE restricted here than it is in
+  -- production, which is the direction that hides defects rather than
+  -- revealing them: a policy gap would pass locally and fail live.
+  -- Applied unconditionally so an already-created role is corrected too.
+  alter role service_role bypassrls;
+  alter role anon nobypassrls;
+  alter role authenticated nobypassrls;
 end
 $$;
 

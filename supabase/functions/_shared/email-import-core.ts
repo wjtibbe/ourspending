@@ -25,6 +25,7 @@ import {
   resolveImportContext, resolveOccurredAt, safeError, type NormalizedTransaction,
 } from "./import-core.ts";
 import { categorizeTransaction, type AiClassifier } from "./merchant-categorization.ts";
+import { reconcileEnabled, reconcileTransaction } from "./reconcile-import.ts";
 
 /** Records an outcome on an already-claimed ledger row. Never throws. */
 export async function markMessage(db: Db, rowId: string, patch: Row): Promise<void> {
@@ -350,15 +351,78 @@ export async function importClaimedMessage(db: Db, params: {
     // a failed one.
     const accountId = await resolveAccountId(db, ctx.householdId, "wise");
 
+    const override = {
+      category: categorization.category,
+      source: categorization.provenance,
+      matched: categorization.matched,
+    };
+
+    // ---- Phase 2: the reconciliation engine, behind a flag ----------------
+    // Off unless RECONCILE_ENABLED is set, so this deploy changes nothing
+    // until someone turns it on, and turning it back off is a variable, not
+    // a revert. With it on, the SAME transaction becomes an event first and
+    // an expense second, which is what lets a later statement line recognise
+    // this import rather than duplicate it.
+    if (reconcileEnabled()) {
+      const r = await reconcileTransaction(db, ctx, tx, {
+        source: "wise_email",
+        // The ledger row id, not the Gmail message id. The row is claimed
+        // exactly once per provider message (claimMessage() owns that), so
+        // it already IS one-observation-per-id -- and it keeps its value
+        // across a retry of a failed row, which is what lets the engine
+        // resume that attempt instead of treating it as a second purchase.
+        sourceEventId: rowId,
+        confidence: "notified",
+        // claimMessage() took this row before we got here, and the ledger's
+        // unique index on provider_message_id means no second worker holds
+        // it. That is exactly the guarantee the engine needs to finish a
+        // crashed attempt immediately instead of waiting out a grace period.
+        holdsLock: true,
+        accountId,
+        externalRef: tx.externalRef,
+      }, override);
+
+      if (r.status === "failed") {
+        await markMessage(db, rowId, { status: "failed", error_summary: r.reason });
+        return { outcome: "failed", reason: r.reason };
+      }
+      if (r.status === "duplicate") {
+        await markMessage(db, rowId, { status: "duplicate", skip_reason: "transaction_event" });
+        return { outcome: "duplicate", reason: "transaction_event" };
+      }
+      if (r.status === "held") {
+        // Stored, flagged, and waiting for a person. NOT an error and not a
+        // silent drop: the money is recorded as an event, it is simply not
+        // on the ledger until someone says which transaction it is.
+        await markMessage(db, rowId, { status: "skipped", skip_reason: "review:" + r.reason });
+        return { outcome: "skipped", reason: "review:" + r.reason };
+      }
+
+      // "imported" created the ledger row; "linked" attached this email to
+      // one another source already created. Both are a success for this
+      // message, and both point the ledger row at the same expense.
+      const expenseId = r.expenseId;
+      const category = r.status === "imported" ? r.category : categorization.category;
+      await markMessage(db, rowId, {
+        status: "imported",
+        household_id: ctx.householdId,
+        expense_id: expenseId,
+        mapped_category: category,
+        category_source: categorization.provenance,
+        category_match: categorization.matched,
+        error_summary: null,
+        raw_text: null,
+        raw_html: null,
+        raw_content_expires_at: null,
+      });
+      return { outcome: "imported", expenseId, category };
+    }
+
     const result = await createExpense(db, ctx, tx, {
       sourceProvider: "wise",
       conversionSource: wiseEmailParser.provider,
       accountId,
-    }, {
-      category: categorization.category,
-      source: categorization.provenance,
-      matched: categorization.matched,
-    });
+    }, override);
     if (result.status === "failed") {
       await markMessage(db, rowId, { status: "failed", error_summary: result.reason });
       return { outcome: "failed", reason: result.reason };

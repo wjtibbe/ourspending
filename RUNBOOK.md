@@ -326,3 +326,70 @@ Afterwards, check `supabase/ledger_status.sql` for rows stuck at `received` or
   `purge-email-import-oauth-states`
 * No message bodies left past expiry (the count in step 6b is 0)
 * If there was an outage: nothing missing from the gap — step 9
+* The reconciliation engine is deployed and OFF unless you turned it on — step 10
+
+---
+
+## Step 10 — the reconciliation engine (Phase 2), when you want it on
+
+The engine is deployed but **off**. Nothing routes through it until
+`RECONCILE_ENABLED` is set on the Edge Functions, and unsetting it puts the
+previous import path straight back — there is no data to migrate either way,
+because every `transaction_events` row the engine writes is additive and
+inert when the flag is off.
+
+Turn it on:
+
+    Supabase Dashboard -> Project Settings -> Edge Functions -> Secrets
+      RECONCILE_ENABLED = 1
+
+Only `1` and `true` count. Anything else, including a typo and the variable
+being absent, leaves the old path in charge — a flag that failed open would
+make a misspelling a silent cutover.
+
+Then redeploy the functions (or wait for the next deploy) so they pick the
+secret up, and watch the first hour:
+
+```sql
+-- What the engine decided, newest first.
+select source, confidence, kind, match_method, needs_review, review_reason,
+       expense_id is not null as linked, occurred_at
+  from public.transaction_events
+ order by created_at desc
+ limit 50;
+
+-- The queue: observations it refused to decide on its own.
+select * from public.transaction_review_queue order by created_at desc;
+
+-- The number that matters. Before and after should both be 0.
+select count(*) as expenses_without_account
+  from public.expenses where account_id is null;
+```
+
+What you should see with one source running (Wise email): every event
+`match_method = 'new'`, `needs_review = false`, one expense each — i.e.
+exactly what the old path produced. Cross-source linking only starts to
+happen once a second source exists, which is Phase 4 (Apple Pay) and Phase 5
+(statements).
+
+Turn it off: delete the secret and redeploy. Events already written stay;
+they are read by nothing while the flag is off.
+
+### If the queue fills up
+
+A row in `transaction_review_queue` is an observation the engine would not
+guess about. `review_reason` says why:
+
+| reason | meaning | what to do |
+|---|---|---|
+| `fuzzy_candidate` | Looks like `suggested_expense_id` but the amount or merchant drifted — a pre-authorisation and its settlement, usually. | Decide: link it, or let it become its own expense. |
+| `ambiguous_candidates` | Several equally good matches that are not interchangeable. | Pick one. |
+| `unknown_account` | A settled line naming an account that is not set up. | Add the account in Settings → Accounts, then reprocess. |
+| `unsupported_currency` | No rate for that currency. | Add the currency and its rate. |
+| `missing_amount` | The source gave no usable amount. | Look at the source message. |
+| `stale_observed` | An Apple Pay tap no bank ever confirmed. | Confirm it happened, or discard. |
+
+Until Phase 7 ships the screen for this, acting on a row means SQL: set
+`expense_id`, `reviewed_at` and `reviewed_by` to link it, or just the latter
+two to dismiss it. **Nothing is lost while a row sits here** — the
+observation is recorded; it is only the ledger entry that is waiting.

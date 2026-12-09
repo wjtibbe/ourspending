@@ -554,6 +554,57 @@ console.log("\n-- the rows the Accounts screen WRITES name only real columns --"
     JSON.stringify(A.archivePatch()) === '{"active":false}');
   check("accounts.active exists to receive it", columnExists("accounts", "active")
     && columnExists("account_cards", "active"));
+
+  // Phase 2 writes a second kind of row. Same hazard, same check -- and this
+  // one matters more, because an event is written on EVERY import, so a
+  // wrong column name would stop every transaction rather than one screen.
+  const R = require(path.join(REPO, "supabase", "functions", "_shared", "reconciliation.ts"));
+  const sample = {
+    householdId: "00000000-0000-0000-0000-000000000000",
+    accountId: null, cardId: null, source: "statement", sourceEventId: "x",
+    confidence: "settled", kind: "purchase", direction: "out",
+    amount: { value: 1, currency: "EUR" }, merchantRaw: "x",
+    occurredAt: "2026-12-08T10:00:00.000Z", externalRef: null,
+  };
+  for (const decision of [
+    { action: "create", matchMethod: "new" },
+    { action: "link", expenseId: "00000000-0000-0000-0000-000000000000",
+      matchMethod: "external_ref" },
+    { action: "review", reason: "fuzzy_candidate", suggestedExpenseId: null },
+  ]) {
+    const row = R.buildEventRow(sample, decision);
+    const bad = Object.keys(row).filter((k) => !columnExists("transaction_events", k));
+    check(`transaction_events row for a '${decision.action}' names only real columns`,
+      bad.length === 0, bad.join(", "));
+  }
+  const createRow = R.buildEventRow(sample, { action: "create", matchMethod: "new" });
+  const requiredEvent = scalar(`select coalesce(string_agg(column_name, ','), '')
+      from information_schema.columns
+     where table_schema='public' and table_name='transaction_events'
+       and is_nullable='NO' and column_default is null`)
+    .split(",").filter(Boolean);
+  check("the event insert supplies every mandatory column",
+    requiredEvent.every((c) => c in createRow),
+    requiredEvent.filter((c) => !(c in createRow)).join(", "));
+
+  // The two vocabularies must agree, or a value the engine emits is refused
+  // by a CHECK at 3am instead of here.
+  for (const k of R.EVENT_KINDS) {
+    check(`the database accepts kind '${k}'`,
+      scalar(`select (('${k}') = any (
+                 select unnest(string_to_array(
+                   replace(replace(substring(pg_get_constraintdef(oid)
+                     from '\\(kind = ANY \\(ARRAY\\[(.*)\\]\\)\\)'), '''', ''), '::text', ''),
+                   ', '))))::text
+                from pg_constraint
+               where conname = 'transaction_events_kind_check'`) === "true");
+  }
+  for (const c of ["settled", "notified", "observed", "manual"]) {
+    check(`confidence_rank() knows '${c}'`,
+      scalar(`select (public.confidence_rank('${c}') is not null)::text`) === "true");
+    check(`and TypeScript ranks '${c}' the same way`,
+      String(R.confidenceRank(c)) === scalar(`select public.confidence_rank('${c}')::text`));
+  }
 }
 
 try { admin(`drop database if exists ${DB}`); } catch { /* best effort */ }
