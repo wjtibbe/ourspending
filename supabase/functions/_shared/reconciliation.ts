@@ -63,6 +63,7 @@ export type MatchMethod =
   | "external_ref"
   | "account_amount_window"
   | "fingerprint"
+  | "reversal"
   | "manual_link";
 
 export type ReviewReason =
@@ -71,6 +72,7 @@ export type ReviewReason =
   | "unknown_account"
   | "unsupported_currency"
   | "missing_amount"
+  | "reversal_target_not_found"
   | "stale_observed";
 
 /** The ladder of ROADMAP.md §2.2. Higher wins; mirrors confidence_rank() in SQL. */
@@ -105,59 +107,92 @@ export function outranks(a: string | null | undefined, b: string | null | undefi
  * bill is the case that matters: the spending already counted when the card
  * was used, so counting the repayment too would double it.
  *
- * An ATM withdrawal is deliberately NOT a transfer. It leaves the bank and
- * becomes cash the household then spends without any source observing it, so
- * treating the withdrawal itself as the spend is the only account of it that
- * does not simply lose the money. A household that later tracks a cash
- * account can reclassify; nothing here prevents that.
+ * An ATM withdrawal is a transfer too, into cash. The money has left the
+ * bank but has not been spent on anything yet; it is spent later, in shops
+ * that send no notification. Counting the withdrawal itself as consumption
+ * gets the running total right only by accident and gets every category
+ * wrong, so the withdrawal moves money to the cash account and the spending
+ * is recorded when it actually happens.
  */
 export function isTransferKind(kind: EventKind): boolean {
-  return kind === "transfer" || kind === "card_repayment";
+  return kind === "transfer" || kind === "card_repayment" || kind === "atm_withdrawal";
 }
 
-export type SpendEffect = "spend" | "refund" | "excluded";
+/**
+ * What a movement does to the household's NET spending.
+ *
+ *   spend     adds to it
+ *   refund    subtracts from it — money back for a specific purchase
+ *   cashback  subtracts from it, but is not a refund of anything: it is
+ *             earned on a balance, belongs to no purchase and no shop.
+ *             Folding it in with refunds would make "how much did that shop
+ *             give back" unanswerable, so it is counted separately.
+ *   excluded  neither — the money moved between accounts the household owns
+ */
+export type SpendEffect = "spend" | "refund" | "cashback" | "excluded";
 
 export function spendEffect(kind: EventKind, direction: Direction): SpendEffect {
   if (isTransferKind(kind)) return "excluded";
-  if (kind === "refund" || kind === "cashback") return "refund";
+  if (kind === "cashback") return "cashback";
+  if (kind === "refund") return "refund";
   // A purchase that arrives with direction "in" is a reversal of one.
   return direction === "in" ? "refund" : "spend";
 }
 
+/** Whether this movement gives money back rather than taking it. */
+export function reducesSpending(kind: EventKind, direction: Direction): boolean {
+  const e = spendEffect(kind, direction);
+  return e === "refund" || e === "cashback";
+}
+
 /**
- * The signed amount for the ledger: a refund reduces spending, so it is
- * stored negative. `expenses.amount_orig` carries no positivity constraint,
- * which is what makes this representable without a second table.
+ * The signed amount for the ledger: anything that gives money back is stored
+ * negative, so every existing total, filter and chart subtracts it with no
+ * special case. `expenses.amount_orig` carries no positivity constraint,
+ * which is what makes that representable without a second table.
  */
 export function signedAmount(value: number, kind: EventKind, direction: Direction): number {
   const magnitude = Math.abs(value);
-  return spendEffect(kind, direction) === "refund" ? -magnitude : magnitude;
+  return reducesSpending(kind, direction) ? -magnitude : magnitude;
 }
 
 export type AccountRef = {
   id: string;
   householdId: string;
   settlesToAccountId: string | null;
+  /** "payment" | "credit_card" | "ewallet" | "cash". Optional: older callers. */
+  kind?: string;
+  active?: boolean;
 };
 
 /**
- * For a repayment debited from `accountId`, the card it pays off: the
- * account that names this one as the account that settles it. Returns null
- * when nothing names it, which is the honest answer — the repayment is still
- * excluded from spend, it just has no counterpart recorded.
+ * Where the money went, for a movement between the household's own accounts.
  *
- * More than one card settling to the same current account is normal, and in
- * that case the counterpart is genuinely unknown from the debit alone, so
- * null is returned rather than the first of several.
+ *   card_repayment  the card it pays off: the account that names this one as
+ *                   the account that settles it. More than one card settling
+ *                   to the same current account is normal, and the debit
+ *                   alone cannot say which, so null is returned rather than
+ *                   a guess between them.
+ *   atm_withdrawal  the household's cash account, when it has exactly one.
+ *
+ * Null is the honest answer when it cannot be determined: the movement is
+ * still excluded from spend, it just has no counterpart recorded.
  */
 export function counterpartAccountId(
   kind: EventKind,
   accountId: string | null,
   accounts: readonly AccountRef[],
 ): string | null {
-  if (kind !== "card_repayment" || !accountId) return null;
-  const cards = accounts.filter((a) => a.settlesToAccountId === accountId);
-  return cards.length === 1 ? cards[0].id : null;
+  if (!accountId) return null;
+  if (kind === "card_repayment") {
+    const cards = accounts.filter((a) => a.settlesToAccountId === accountId);
+    return cards.length === 1 ? cards[0].id : null;
+  }
+  if (kind === "atm_withdrawal") {
+    const cash = accounts.filter((a) => a.kind === "cash" && a.active !== false);
+    return cash.length === 1 ? cash[0].id : null;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -320,10 +355,20 @@ export type CandidateEvent = {
   kind: EventKind;
   direction: Direction;
   amount: Money;
+  /** The merchant's own amount when a conversion happened. Metadata — except
+   *  for a reversal, where it is the only thing that identifies the original. */
+  merchantAmount?: Money | null;
   merchantRaw: string | null;
   /** ISO 8601 UTC. */
   occurredAt: string;
   externalRef: string | null;
+  /**
+   * Set when this event UNDOES an earlier one and states its amount in the
+   * merchant's currency, not the account's — a cancelled card payment. The
+   * engine finds the original and mirrors its euro amount, so the pair nets
+   * to zero without converting anything at a rate that did not apply then.
+   */
+  reversalOf?: { merchant: string | null; amount: Money } | null;
 };
 
 /** An event already in the database, with whatever reconciliation decided. */
@@ -331,6 +376,8 @@ export type StoredEvent = CandidateEvent & {
   id: string;
   expenseId: string | null;
   fingerprint: string | null;
+  /** The expense this event already undid. Optional: older callers. */
+  reversesExpenseId?: string | null;
 };
 
 export type ExpenseRef = {
@@ -351,6 +398,11 @@ export type Decision =
   | { action: "link"; expenseId: string; matchMethod: MatchMethod }
   /** A transaction nothing else has seen. */
   | { action: "create"; matchMethod: "new" }
+  /**
+   * Undoes an earlier transaction. The new ledger row mirrors the target's
+   * own amount and rate, negated — never a fresh conversion.
+   */
+  | { action: "reverse"; targetExpenseId: string; targetEventId: string }
   /** Not decidable without a person. The event is stored and flagged. */
   | { action: "review"; reason: ReviewReason; suggestedExpenseId: string | null };
 
@@ -434,6 +486,74 @@ export function reconcile(
     const same = pool.find((e) => e.source === candidate.source && e.fingerprint === fp);
     if (same) return { action: "duplicate", eventId: same.id, reason: "fingerprint" };
   }
+
+  // Ordered BEFORE the guards below on purpose. A reversal's amount is the
+  // merchant's, in the merchant's currency, and it is never converted --
+  // the original's euro figure is mirrored instead. Running the
+  // unsupported-currency guard first would hold every cancellation of a
+  // payment made in a currency the household holds no rate for, which is
+  // exactly the case this path exists to handle.
+  // --- 0b. a reversal names the transaction it undoes ---------------------
+  //
+  // A cancelled card payment states the MERCHANT's amount ("Taxi App
+  // cancelled your payment of 1,565 KES") and never says what returned to
+  // the account. Converting 1,565 KES at today's rate would reverse a
+  // different number from the one that was taken, and would leave the pair
+  // not quite netting to zero forever after. So the original is found by the
+  // one thing both mails agree on -- the merchant's own amount -- and its
+  // euro figure is mirrored.
+  if (candidate.reversalOf) {
+    const want = candidate.reversalOf.amount;
+    const targets = pool
+      .filter((e) =>
+        e.expenseId &&
+        e.direction === "out" &&
+        !isTransferKind(e.kind) &&
+        e.merchantAmount != null &&
+        sameMoney(e.merchantAmount, want) &&
+        minutesBetween(e.occurredAt, candidate.occurredAt) <= policy.fuzzyWindowMinutes &&
+        (candidate.reversalOf!.merchant == null ||
+          merchantSimilarity(e.merchantRaw ?? "", candidate.reversalOf!.merchant) >=
+            policy.merchantThreshold)
+      )
+      .sort(byOccurredThenId);
+
+    // Already-reversed originals are not offered twice. The key is what each
+    // event REVERSED, not what expense it created: a reversal's own
+    // expense_id points at the new negative row, so matching on that would
+    // never exclude anything and every cancellation would undo the same
+    // purchase -- showing refunds that never happened.
+    const claimed = new Set(
+      pool
+        .map((e) => (e as { reversesExpenseId?: string | null }).reversesExpenseId)
+        .filter((id): id is string => !!id),
+    );
+    const free = targets.filter((t) => !claimed.has(t.expenseId!));
+
+    if (free.length === 1 || (free.length > 1 && interchangeable(free))) {
+      return {
+        action: "reverse",
+        targetExpenseId: free[0].expenseId!,
+        targetEventId: free[0].id,
+      };
+    }
+    if (free.length > 1) {
+      return {
+        action: "review",
+        reason: "ambiguous_candidates",
+        suggestedExpenseId: free[0].expenseId,
+      };
+    }
+    // Nothing to undo. Possibly the original was never imported, possibly it
+    // is older than the window. Either way, inventing an amount is the one
+    // thing that must not happen.
+    return {
+      action: "review",
+      reason: "reversal_target_not_found",
+      suggestedExpenseId: targets[0]?.expenseId ?? null,
+    };
+  }
+
 
   // --- guards that must not be guessed at ---------------------------------
   if (!Number.isFinite(candidate.amount.value) || candidate.amount.value === 0) {
@@ -701,13 +821,19 @@ export function buildEventRow(
       ? decision.matchMethod
       : decision.action === "create"
       ? "new"
+      : decision.action === "reverse"
+      ? "reversal"
       : null;
 
-  const merchantAmount =
-    extra.merchantAmount &&
-    extra.merchantAmount.currency.toUpperCase() !== candidate.amount.currency.toUpperCase()
-      ? extra.merchantAmount
-      : null;
+  // A reversal's own amount IS the merchant amount, so the usual
+  // "different currency means a real conversion" test would throw it away.
+  // Keeping it is what lets a later reversal recognise the same original.
+  const given = extra.merchantAmount ?? candidate.merchantAmount ?? null;
+  const merchantAmount = candidate.reversalOf
+    ? candidate.reversalOf.amount
+    : given && given.currency.toUpperCase() !== candidate.amount.currency.toUpperCase()
+    ? given
+    : null;
 
   return {
     household_id: candidate.householdId,
@@ -730,6 +856,7 @@ export function buildEventRow(
     fingerprint: fingerprintOf(candidate),
     expense_id: linked,
     match_method: mm,
+    reverses_expense_id: decision.action === "reverse" ? decision.targetExpenseId : null,
     needs_review: review,
     review_reason: review ? decision.reason : null,
     suggested_expense_id: review ? decision.suggestedExpenseId : null,

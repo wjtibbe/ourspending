@@ -63,6 +63,25 @@ export type NormalizedTransaction = {
   receivedAt?: string | null;
   direction: "out" | "in";
   status: "completed" | "declined" | "reversed" | "refund" | "unknown";
+  /**
+   * What KIND of movement this is, when the parser can tell. Optional so
+   * every pre-existing caller keeps working and keeps meaning "purchase".
+   *
+   * The legacy import path cannot represent anything but a purchase -- it has
+   * no transfer flag and no negative amounts -- so classifyNormalized() skips
+   * the others rather than flattening them into spend. They import once the
+   * reconciliation engine is switched on.
+   */
+  kind?: "purchase" | "refund" | "cashback" | "transfer" | "card_repayment"
+    | "atm_withdrawal" | "fee";
+  /**
+   * Set when this message UNDOES an earlier one and states the amount in the
+   * merchant's currency rather than the account's (a cancelled card payment).
+   * The engine matches it to the original and mirrors that expense's own euro
+   * amount, so the pair nets to zero without converting anything at a rate
+   * that did not apply at the time.
+   */
+  reversalOf?: { merchant: string | null; amount: Money };
   /** What actually left the account, in the account's own currency. */
   amount: Money;
   /** The merchant's own amount when a conversion happened. Metadata only. */
@@ -86,7 +105,13 @@ export type ImportContext = {
   householdId: string;
   /** 0 or 1 — the household member slot that owns this input method. */
   slot: number;
-  rates: { usd: number; cop: number };
+  /**
+   * `usd` and `cop` are the two the app has always carried. `perEur` is the
+   * open-ended map from household_rates, which is what makes a new currency
+   * pair one INSERT instead of a code change. The two legacy fields stay so
+   * every existing caller and test keeps working unchanged.
+   */
+  rates: { usd: number; cop: number; perEur?: Record<string, number> };
   allowed: Set<string>;
   now: Date;
   /**
@@ -103,12 +128,54 @@ export const isContextFailure = (
   v: ImportContext | ContextFailure,
 ): v is ContextFailure => "error" in v;
 
-/** Mirrors perEur() in app.js, so imported rows convert exactly like typed ones. */
-export function perEur(currency: string, rates: { usd: number; cop: number }): number {
-  if (currency === "EUR") return 1;
-  if (currency === "USD") return rates.usd;
-  if (currency === "COP") return rates.cop;
+/**
+ * How many of `currency` one euro buys. Mirrors perEur() in app.js, so an
+ * imported row converts exactly like a typed one.
+ *
+ * The household_rates map wins when it has the pair, which is what lets a
+ * new currency be added with one INSERT. The two hardcoded fields remain as
+ * the fallback so a household whose rates have not been seeded yet -- or a
+ * caller that never had the map -- behaves exactly as before.
+ *
+ * Throws rather than guessing: converting at a rate nobody holds is how a
+ * total silently becomes wrong.
+ */
+export function perEur(
+  currency: string,
+  rates: { usd: number; cop: number; perEur?: Record<string, number> },
+): number {
+  const code = currency.toUpperCase();
+  if (code === "EUR") return 1;
+  const fromMap = rates.perEur?.[code];
+  if (typeof fromMap === "number" && Number.isFinite(fromMap) && fromMap > 0) return fromMap;
+  if (code === "USD" && rates.usd > 0) return rates.usd;
+  if (code === "COP" && rates.cop > 0) return rates.cop;
   throw new Error("unsupported_currency");
+}
+
+/**
+ * The household's rate map. Best-effort, exactly like householdTimezone():
+ * PostgREST fails a whole request for an unknown relation, so on a project
+ * where 20261209140000 has not been applied this returns {} and the two
+ * legacy columns carry on doing the job.
+ */
+export async function householdRates(
+  db: Db,
+  householdId: string,
+): Promise<Record<string, number>> {
+  try {
+    const rows = await db.select(
+      `household_rates?household_id=eq.${q(householdId)}&select=currency,per_eur`,
+    );
+    const out: Record<string, number> = {};
+    for (const r of rows) {
+      const v = Number(r.per_eur);
+      if (Number.isFinite(v) && v > 0) out[String(r.currency).toUpperCase()] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -231,6 +298,7 @@ export async function resolveImportContext(
     rates: {
       usd: Number(households[0]?.usd_per_eur ?? 0),
       cop: Number(households[0]?.cop_per_eur ?? 0),
+      perEur: await householdRates(db, householdId),
     },
     allowed: await allowedCategories(db, householdId),
     now,
@@ -256,12 +324,54 @@ export type Classification =
  */
 export function classifyNormalized(tx: NormalizedTransaction): Classification {
   if (tx.direction === "in") return { action: "skip", reason: "incoming" };
+  // A kind this path cannot represent. The legacy expense row has no transfer
+  // flag and no counterpart, so importing an ATM withdrawal here would book
+  // cash-in-hand as consumption and then book the shop it was spent in as
+  // nothing. Skipping says so, instead of being quietly wrong; these import
+  // properly once the reconciliation engine is switched on.
+  if (tx.kind && tx.kind !== "purchase") {
+    return { action: "skip", reason: `kind_needs_engine_${tx.kind}` };
+  }
   if (tx.status !== "completed") return { action: "skip", reason: `status_${tx.status}` };
   if (!SUPPORTED_CURRENCIES.has(tx.amount.currency)) {
     return { action: "skip", reason: `unsupported_currency_${tx.amount.currency}` };
   }
   if (!Number.isFinite(tx.amount.value) || tx.amount.value <= 0) {
     // The app stores expenses as positive amounts (AddExpense rejects <= 0).
+    return { action: "skip", reason: "non_positive_amount" };
+  }
+  return { action: "import", reason: null };
+}
+
+/**
+ * The same question, asked of the reconciliation engine, which can represent
+ * more than the legacy path can.
+ *
+ * What it still refuses:
+ *
+ *   * a declined or reversed transaction, which never moved money;
+ *   * a zero or non-numeric amount, which says nothing at all.
+ *
+ * What it now accepts, and the legacy path does not: money coming IN (a
+ * refund, a cancellation, cashback) and kinds that are not spend (an ATM
+ * withdrawal, a transfer). Those become signed or excluded ledger rows
+ * rather than being dropped.
+ *
+ * Currency is deliberately NOT checked here. The engine holds an unsupported
+ * currency for review instead of skipping it, because a skipped message is
+ * invisible and a held one is a line in a queue with the amount still on it.
+ */
+export function classifyForEngine(tx: NormalizedTransaction): Classification {
+  const kind = tx.kind ?? "purchase";
+  // A cancellation arrives as status "refund" and IS money moving back, so
+  // the status gate only rejects the two states that moved nothing.
+  if (tx.status === "declined" || tx.status === "reversed") {
+    return { action: "skip", reason: `status_${tx.status}` };
+  }
+  if (kind === "purchase" && tx.direction === "out" && tx.status !== "completed") {
+    return { action: "skip", reason: `status_${tx.status}` };
+  }
+  if (!Number.isFinite(tx.amount.value) || tx.amount.value === 0) {
     return { action: "skip", reason: "non_positive_amount" };
   }
   return { action: "import", reason: null };

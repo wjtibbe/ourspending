@@ -20,12 +20,12 @@
 // same reason.
 
 import {
-  buildExpenseRow, perEur, q, safeError,
+  DEFAULT_TIMEZONE, buildExpenseRow, calendarDayIn, perEur, q, safeError,
   type CategoryOverride, type Db, type ImportContext, type NormalizedTransaction, type Row,
 } from "./import-core.ts";
 import {
   DEFAULT_POLICY, buildEventRow, counterpartAccountId, expenseCorrection, fingerprintOf,
-  isTransferKind, normalizeMerchant, reconcile, spendEffect,
+  isTransferKind, normalizeMerchant, reconcile, reducesSpending,
   type AccountRef, type CandidateEvent, type Confidence, type Decision,
   type EventKind, type Policy, type StoredEvent,
 } from "./reconciliation.ts";
@@ -119,9 +119,21 @@ export function buildCandidate(
     kind: deriveKind(tx, input),
     direction: tx.direction,
     amount: { value: tx.amount.value, currency: tx.amount.currency.toUpperCase() },
+    merchantAmount: tx.merchantAmount
+      ? { value: tx.merchantAmount.value, currency: tx.merchantAmount.currency.toUpperCase() }
+      : null,
     merchantRaw: tx.merchant,
     occurredAt,
     externalRef: input.externalRef ?? null,
+    reversalOf: tx.reversalOf
+      ? {
+        merchant: tx.reversalOf.merchant,
+        amount: {
+          value: tx.reversalOf.amount.value,
+          currency: tx.reversalOf.amount.currency.toUpperCase(),
+        },
+      }
+      : null,
   };
 }
 
@@ -131,15 +143,21 @@ export function buildCandidate(
 
 const EVENT_COLS =
   "id,household_id,account_id,card_id,source,source_event_id,confidence,kind," +
-  "direction,amount_value,amount_currency,merchant_raw,occurred_at,external_ref," +
-  "fingerprint,expense_id,needs_review,created_at";
+  "direction,amount_value,amount_currency,merchant_amount,merchant_currency," +
+  "merchant_raw,occurred_at,external_ref,fingerprint,expense_id,needs_review," +
+  "created_at,reverses_expense_id";
 
 /**
  * A pool event carries one field the pure engine does not need but this
  * module does: whether it is already held for review. A held event is NOT
  * unfinished work to resume -- it is finished work waiting on a person.
  */
-export type PoolEvent = StoredEvent & { needsReview: boolean; createdAt: string | null };
+export type PoolEvent = StoredEvent & {
+  needsReview: boolean;
+  createdAt: string | null;
+  /** The expense this event already undid, if any. */
+  reversesExpenseId: string | null;
+};
 
 const toStored = (r: Row): PoolEvent => ({
   id: String(r.id),
@@ -152,6 +170,11 @@ const toStored = (r: Row): PoolEvent => ({
   kind: String(r.kind) as EventKind,
   direction: r.direction === "in" ? "in" : "out",
   amount: { value: Number(r.amount_value), currency: String(r.amount_currency) },
+  // Carried because it is the ONLY thing a cancelled payment and the
+  // purchase it undoes agree on: both state the merchant's own amount.
+  merchantAmount: r.merchant_amount == null || r.merchant_currency == null
+    ? null
+    : { value: Number(r.merchant_amount), currency: String(r.merchant_currency) },
   merchantRaw: r.merchant_raw == null ? null : String(r.merchant_raw),
   occurredAt: new Date(String(r.occurred_at)).toISOString(),
   externalRef: r.external_ref == null ? null : String(r.external_ref),
@@ -159,6 +182,7 @@ const toStored = (r: Row): PoolEvent => ({
   fingerprint: r.fingerprint == null ? null : String(r.fingerprint),
   needsReview: r.needs_review === true,
   createdAt: r.created_at == null ? null : new Date(String(r.created_at)).toISOString(),
+  reversesExpenseId: r.reverses_expense_id == null ? null : String(r.reverses_expense_id),
 });
 
 /**
@@ -256,7 +280,10 @@ export function buildReconciledExpense(
   out.verification = candidate.confidence;
   if (candidate.accountId) out.account_id = candidate.accountId;
 
-  if (spendEffect(candidate.kind, candidate.direction) === "refund") {
+  // reducesSpending(), not spendEffect() === "refund": cashback has its own
+  // effect so it stays distinguishable from a shop refund, and comparing
+  // against one value silently stopped negating it.
+  if (reducesSpending(candidate.kind, candidate.direction)) {
     out.amount_orig = -Math.abs(Number(out.amount_orig));
     out.amount_eur = -Math.abs(Number(out.amount_eur));
     if (out.merchant_amount != null) {
@@ -275,13 +302,18 @@ export function buildReconciledExpense(
 export async function loadAccounts(db: Db, householdId: string): Promise<AccountRef[]> {
   try {
     const rows = await db.select(
-      `accounts?household_id=eq.${q(householdId)}&select=id,household_id,settles_to_account_id`,
+      `accounts?household_id=eq.${q(householdId)}` +
+        `&select=id,household_id,settles_to_account_id,kind,active`,
     );
     return rows.map((r) => ({
       id: String(r.id),
       householdId: String(r.household_id),
       settlesToAccountId:
         r.settles_to_account_id == null ? null : String(r.settles_to_account_id),
+      // `kind` and `active` are what let an ATM withdrawal find the cash
+      // account it moves money into.
+      kind: r.kind == null ? undefined : String(r.kind),
+      active: r.active !== false,
     }));
   } catch {
     // Only affects counterpart attribution, never whether money is counted.
@@ -385,6 +417,77 @@ export async function reconcileTransaction(
         eventId,
         reason: decision.reason,
         suggestedExpenseId: decision.suggestedExpenseId,
+      };
+    }
+
+    // --- a reversal mirrors the row it undoes -------------------------------
+    //
+    // Deliberately NOT a fresh conversion. The cancellation mail states the
+    // merchant's amount only, and converting that at today's rate would
+    // reverse a different number from the one that was taken -- leaving the
+    // pair not quite netting to zero, forever. Copying amount_eur,
+    // amount_orig, currency and rate_used from the original and negating
+    // them is exact, and leaves the original row untouched.
+    if (decision.action === "reverse") {
+      const target = (await db.select(
+        `expenses?id=eq.${q(decision.targetExpenseId)}` +
+          `&select=id,amount_orig,currency,amount_eur,rate_used,category,note,` +
+          `account_id,payer,kind,merchant_amount,merchant_currency`,
+      ))[0];
+      if (!target) {
+        if (eventId) {
+          await db.patch(`transaction_events?id=eq.${q(eventId)}`, {
+            needs_review: true, review_reason: "reversal_target_not_found",
+            match_method: null, reverses_expense_id: null,
+          });
+        }
+        return {
+          status: "held", eventId,
+          reason: "reversal_target_not_found", suggestedExpenseId: null,
+        };
+      }
+
+      const occurred = new Date(candidate.occurredAt).toISOString();
+      const row: Row = {
+        household_id: ctx.householdId,
+        amount_orig: -Math.abs(Number(target.amount_orig)),
+        currency: target.currency,
+        amount_eur: -Math.abs(Number(target.amount_eur)),
+        rate_used: target.rate_used,
+        kind: target.kind,
+        payer: target.payer,
+        // Same category as the purchase, so the reversal lands in the same
+        // bucket it is cancelling out rather than in "other".
+        category: target.category,
+        note: ("Cancelled: " + String(target.note ?? "")).slice(0, 60),
+        spent_on: calendarDayIn(occurred, ctx.timezone ?? DEFAULT_TIMEZONE),
+        created_by: ctx.userId,
+        merchant_amount: target.merchant_amount == null
+          ? null
+          : -Math.abs(Number(target.merchant_amount)),
+        merchant_currency: target.merchant_currency,
+        had_currency_conversion: target.merchant_currency != null,
+        amount_authority: "reversal_of_original",
+        source_provider: candidate.source,
+        occurred_at: occurred,
+        account_id: target.account_id,
+        verification: candidate.confidence,
+        is_transfer: false,
+      };
+      const inserted = await db.insert("expenses", row);
+      const expenseId = inserted[0]?.id ? String(inserted[0].id) : null;
+      if (eventId) {
+        await db.patch(`transaction_events?id=eq.${q(eventId)}`, {
+          expense_id: expenseId,
+          reverses_expense_id: decision.targetExpenseId,
+        });
+      }
+      return {
+        status: "imported",
+        expenseId,
+        eventId,
+        category: String(target.category),
+        categoryFallback: false,
       };
     }
 

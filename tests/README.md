@@ -15,6 +15,8 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/transaction-time.test.ts
     node --experimental-strip-types tests/reconciliation.test.ts
     node --experimental-strip-types tests/reconcile-import.test.ts
+    node --experimental-strip-types tests/wise-phase3-templates.test.ts
+    node --experimental-strip-types tests/phase3-import-paths.test.ts
     node tests/expense-display.test.js
     node tests/accounts.test.js
     node tests/i18n.test.js
@@ -406,6 +408,35 @@ Resuming someone else's half-written event would double it too, so an unlinked
 event is only adopted once it is older than `resumeAfterMinutes`, unless the
 caller holds a per-observation lock and says so. The email importer does, via
 its ledger claim.
+
+`wise-phase3-templates.test.ts` covers the four templates Phase 3 added:
+ATM withdrawal, refund, cancelled payment and cashback. Every wording in it
+was read from the live mailbox before a line of parser was written — the
+parser's own header forbids inventing a template, on the grounds that one
+which looks finished and passes tests written against the same invention is
+worse than one that admits it cannot read something. The *structure* is real;
+the merchants and amounts are not, because nothing in this repository should
+carry a record of what someone actually bought.
+
+Two cases in it are worth knowing about. The cashback template reads a list
+of amounts that sits directly above a list of percentages — `* 0.82 EUR`
+then `* EUR: 1.2%` — so the section boundary is the whole safety of it;
+reading one line further imports 1.20 EUR that nobody was paid. And the
+cancellation states the merchant's amount only ("1,565 KES") and never says
+what returned to the account, so it is emitted as a reversal for the engine
+to match rather than converted at a rate that did not apply at the time.
+
+`phase3-import-paths.test.ts` runs every one of those messages through
+`importClaimedMessage` **twice**, with `RECONCILE_ENABLED` off and on, and
+asserts both answers. The riskiest property of Phase 3 is not that the engine
+works — it is that the old path still behaves exactly as it did, because that
+is what production is running and the new templates changed what the parser
+hands it. With the flag off, a kind the legacy expense row cannot represent
+is skipped with a reason rather than flattened into spend; an ATM withdrawal
+booked as consumption would be precisely the error the kinds exist to
+prevent. The file also pins what each path's duplicate protection actually
+is: the ledger claim on both, plus a unique index on the engine, which is
+what makes a future source with no claim table safe.
 
 `reconciliation-schema.test.js` covers what only PostgreSQL can promise: that
 source-level idempotency is a unique index rather than a hopeful check, that

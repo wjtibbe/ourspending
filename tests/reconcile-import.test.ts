@@ -41,7 +41,7 @@ const EVENT_COLUMNS = new Set([
   "occurred_at", "occurred_at_source", "external_ref", "fingerprint",
   "expense_id", "match_method", "needs_review", "review_reason",
   "suggested_expense_id", "reviewed_at", "reviewed_by", "payload",
-  "created_at", "updated_at",
+  "reverses_expense_id", "created_at", "updated_at",
 ]);
 
 const EXPENSE_COLUMNS = new Set([
@@ -381,6 +381,166 @@ console.log("\n-- refunds and transfers --");
     "the account that settles to the debited one");
   check("the event records the kind",
     db2.rows("transaction_events")[0].kind === "card_repayment");
+}
+
+console.log("\n-- a cancelled payment reverses the purchase it undoes --");
+{
+  const db = seed();
+  // The original: 1,565 KES at the merchant, 9.80 EUR off the account.
+  const purchase = await reconcileTransaction(db, ctx, tx({
+    amount: { value: 9.8, currency: "EUR" },
+    merchantAmount: { value: 1565, currency: "KES" },
+    merchant: "Taxi App",
+    occurredAt: "2026-12-08T17:46:00.000Z",
+  }), {
+    source: "wise_email", sourceEventId: "row-p1", confidence: "notified",
+    accountId: ACC, holdsLock: true,
+  }, override);
+  check("the purchase imports", purchase.status === "imported", JSON.stringify(purchase));
+
+  // The cancellation an hour later states the MERCHANT's amount only.
+  const cancel = await reconcileTransaction(db, ctx, tx({
+    direction: "in", status: "refund", kind: "refund",
+    amount: { value: 1565, currency: "KES" },
+    merchantAmount: { value: 1565, currency: "KES" },
+    merchant: "Taxi App",
+    occurredAt: "2026-12-08T18:48:00.000Z",
+    reversalOf: { merchant: "Taxi App", amount: { value: 1565, currency: "KES" } },
+  }), {
+    source: "wise_email", sourceEventId: "row-c1", confidence: "notified",
+    accountId: ACC, kind: "refund", holdsLock: true,
+  }, override);
+  check("the cancellation imports", cancel.status === "imported", JSON.stringify(cancel));
+
+  const rows = db.rows("expenses");
+  check("there are two ledger rows, not one", rows.length === 2);
+  const reversal = rows[1];
+  check("the reversal mirrors the ORIGINAL euro amount, negated",
+    reversal.amount_eur === -9.8 && reversal.amount_orig === -9.8,
+    "converting 1,565 KES at today's rate would reverse a different number");
+  check("it keeps the original's currency and rate",
+    reversal.currency === "EUR" && reversal.rate_used === rows[0].rate_used);
+  check("the pair nets to exactly zero",
+    Number(rows[0].amount_eur) + Number(reversal.amount_eur) === 0);
+  check("it lands in the same category as the purchase",
+    reversal.category === rows[0].category,
+    "otherwise the cancellation shows up in a bucket the purchase never touched");
+  check("the original row is untouched",
+    rows[0].amount_eur === 9.8 && rows[0].amount_orig === 9.8);
+  check("the event records what it reversed",
+    db.rows("transaction_events")[1].reverses_expense_id === rows[0].id &&
+    db.rows("transaction_events")[1].match_method === "reversal");
+  check("KES never needed a rate at any point",
+    reversal.rate_used === rows[0].rate_used,
+    "the account was charged in EUR; only the merchant's side was KES");
+}
+
+console.log("\n-- a cancellation with nothing to undo is held --");
+{
+  const db = seed();
+  const r = await reconcileTransaction(db, ctx, tx({
+    direction: "in", status: "refund", kind: "refund",
+    amount: { value: 999, currency: "KES" },
+    merchant: "Taxi App",
+    reversalOf: { merchant: "Taxi App", amount: { value: 999, currency: "KES" } },
+  }), {
+    source: "wise_email", sourceEventId: "row-c2", confidence: "notified",
+    accountId: ACC, kind: "refund", holdsLock: true,
+  }, override);
+  check("it goes to the review queue",
+    r.status === "held" && r.reason === "reversal_target_not_found", JSON.stringify(r));
+  check("and no amount was invented", db.rows("expenses").length === 0,
+    "the mail never said what came back to the account");
+}
+
+console.log("\n-- one cancellation does not undo two purchases --");
+{
+  const db = seed();
+  for (const id of ["row-t1", "row-t2"]) {
+    await reconcileTransaction(db, ctx, tx({
+      amount: { value: 9.8, currency: "EUR" },
+      merchantAmount: { value: 1565, currency: "KES" },
+      merchant: "Taxi App",
+      occurredAt: id === "row-t1" ? "2026-12-08T17:00:00.000Z" : "2026-12-08T17:30:00.000Z",
+    }), {
+      source: "wise_email", sourceEventId: id, confidence: "notified",
+      accountId: ACC, holdsLock: true,
+    }, override);
+  }
+  check("two identical purchases exist", db.rows("expenses").length === 2);
+
+  const cancelOne = {
+    direction: "in" as const, status: "refund" as const, kind: "refund" as const,
+    amount: { value: 1565, currency: "KES" },
+    merchant: "Taxi App",
+    reversalOf: { merchant: "Taxi App", amount: { value: 1565, currency: "KES" } },
+  };
+  await reconcileTransaction(db, ctx, tx({ ...cancelOne,
+    occurredAt: "2026-12-08T18:00:00.000Z" }), {
+    source: "wise_email", sourceEventId: "row-c3", confidence: "notified",
+    accountId: ACC, kind: "refund", holdsLock: true,
+  }, override);
+  check("the first cancellation reverses one of them",
+    db.rows("expenses").length === 3 &&
+    Number(db.rows("expenses")[2].amount_eur) === -9.8);
+
+  await reconcileTransaction(db, ctx, tx({ ...cancelOne,
+    occurredAt: "2026-12-08T18:05:00.000Z" }), {
+    source: "wise_email", sourceEventId: "row-c4", confidence: "notified",
+    accountId: ACC, kind: "refund", holdsLock: true,
+  }, override);
+  check("a second cancellation reverses the OTHER, not the same one again",
+    db.rows("expenses").length === 4 &&
+    db.rows("transaction_events").filter((e) => e.reverses_expense_id).length === 2 &&
+    new Set(db.rows("transaction_events")
+      .filter((e) => e.reverses_expense_id)
+      .map((e) => e.reverses_expense_id)).size === 2,
+    "reversing the same purchase twice would show a refund that never happened");
+  check("the four rows net to zero",
+    db.rows("expenses").reduce((a, r) => a + Number(r.amount_eur), 0) === 0);
+}
+
+console.log("\n-- an ATM withdrawal moves money, it does not spend it --");
+{
+  const db = seed();
+  db.store.accounts.push({
+    id: "acc-cash", household_id: HH, settles_to_account_id: null,
+    kind: "cash", active: true,
+  });
+  const r = await reconcileTransaction(db, ctx, tx({
+    amount: { value: 240, currency: "EUR" },
+    merchantAmount: { value: 1000000, currency: "COP" },
+    merchant: "Calle Falsa 123",
+  }), {
+    source: "wise_email", sourceEventId: "row-atm", confidence: "notified",
+    accountId: ACC, kind: "atm_withdrawal", holdsLock: true,
+  }, override);
+  check("it imports", r.status === "imported", JSON.stringify(r));
+  const row = db.rows("expenses")[0];
+  check("it is flagged as a transfer", row.is_transfer === true,
+    "the cash has left the bank but has not been spent on anything yet");
+  check("the counterpart is the cash account", row.counterpart_account_id === "acc-cash");
+  check("the amount stays positive", Number(row.amount_orig) === 240,
+    "money moved; none came back");
+}
+
+console.log("\n-- cashback --");
+{
+  const db = seed();
+  const r = await reconcileTransaction(db, ctx, tx({
+    direction: "in", status: "completed",
+    amount: { value: 0.82, currency: "EUR" }, merchant: "Wise cashback",
+  }), {
+    source: "wise_email", sourceEventId: "row-cb", confidence: "notified",
+    accountId: ACC, kind: "cashback", holdsLock: true,
+  }, override);
+  check("it imports", r.status === "imported", JSON.stringify(r));
+  const row = db.rows("expenses")[0];
+  check("it reduces net spending", Number(row.amount_eur) === -0.82);
+  check("it is not a transfer", row.is_transfer === false);
+  check("the event keeps it distinct from a refund",
+    db.rows("transaction_events")[0].kind === "cashback",
+    "so 'what did that shop give back' stays answerable");
 }
 
 console.log("\n-- kind derivation --");
