@@ -145,7 +145,14 @@ jobs:
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
-        run: supabase db push --linked
+        # --yes is required: a Supabase CLI release added an interactive
+        # confirmation to `db push` against a production project, and a
+        # GitHub runner has no terminal to answer it. Without the flag the
+        # push exits 1 with "Confirmation required ... Nothing was changed"
+        # and the deploy fails having applied nothing -- which is how it
+        # failed on fb08f15. The CLI is installed with `version: latest`, so
+        # this behaviour arrived without any change on our side.
+        run: supabase db push --linked --yes
 
       # Explicit allowlist, never `supabase functions deploy` with no name:
       # that would deploy every folder under supabase/functions/, including
