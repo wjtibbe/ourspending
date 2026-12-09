@@ -362,6 +362,159 @@ console.log("\n-- household isolation on the table itself --");
              where table_name='transaction_review_queue' and grantee='anon'`) === "0");
 }
 
+console.log("\n-- Phase 3: reversals --");
+{
+  const mine = scalar(`select id::text from public.expenses where note='mine'`);
+  const theirs = scalar(`select id::text from public.expenses where note='theirs'`);
+  check("an event can record the expense it undid",
+    expectFail(insertEvent({ source: `'wise_email'`, source_event_id: `'rev-1'`,
+                             kind: `'refund'`, direction: `'in'`,
+                             match_method: `'reversal'`,
+                             reverses_expense_id: `'${mine}'` })) === null);
+  check("'reversal' is an accepted match_method",
+    scalar(`select count(*) from public.transaction_events
+             where match_method = 'reversal'`) === "1");
+  check("reversing ANOTHER household's expense is refused",
+    (expectFail(insertEvent({ source: `'wise_email'`, source_event_id: `'rev-2'`,
+                              reverses_expense_id: `'${theirs}'` })) || "")
+      .includes("event_reversal_other_household"),
+    "the guard covers all three expense references, not just two");
+  check("'reversal_target_not_found' is an accepted review reason",
+    expectFail(insertEvent({ source: `'wise_email'`, source_event_id: `'rev-3'`,
+                             needs_review: "true",
+                             review_reason: `'reversal_target_not_found'` })) === null);
+  check("an unknown review reason is still refused",
+    (expectFail(insertEvent({ source: `'x'`, source_event_id: `'rev-4'`,
+                              needs_review: "true", review_reason: `'maybe'` })) || "")
+      .includes("transaction_events_review_reason_check"));
+  check("deleting the reversed expense leaves the event behind",
+    (() => {
+      const e = newExpense(HH1, "to-reverse");
+      run(insertEvent({ source: `'wise_email'`, source_event_id: `'rev-5'`,
+                        reverses_expense_id: `'${e}'` }));
+      run(`delete from public.expenses where id = '${e}'`);
+      return scalar(`select count(*) from public.transaction_events
+                      where source_event_id='rev-5' and reverses_expense_id is null`) === "1";
+    })());
+}
+
+console.log("\n-- Phase 3: rate pairs are data, not code --");
+{
+  // The seeding in 20261209180000 runs against households that ALREADY
+  // exist, so replaying the migrations onto an empty database proves nothing
+  // about it -- the same trap accounts-backfill.test.js exists for. The
+  // households here were created after the replay, so the migration file is
+  // applied once more, which is also the idempotence check.
+  run(`update public.households set usd_per_eur = 1.08, cop_per_eur = 4542.3
+        where id = '${HH1}'`);
+  psql(["-q", "-f", path.join(MIGRATIONS, "20261209180000_reversals_and_rates.sql")]);
+
+  check("the legacy pair was seeded into household_rates",
+    scalar(`select count(*) from public.household_rates
+             where household_id='${HH1}' and currency in ('EUR','USD','COP')`) === "3");
+  check("EUR is stored as 1, so a lookup has no special case",
+    scalar(`select per_eur::text from public.household_rates
+             where household_id='${HH1}' and currency='EUR'`) === "1");
+  check("the seeded rate matches what the household column held",
+    scalar(`select (r.per_eur = h.usd_per_eur)::text
+              from public.household_rates r join public.households h on h.id = r.household_id
+             where r.household_id='${HH1}' and r.currency='USD'`) === "true");
+  check("every household gets EUR",
+    scalar(`select count(*) from public.household_rates
+             where household_id='${HH2}' and currency='EUR'`) === "1");
+  check("a second household is seeded from ITS OWN columns, not the first's",
+    scalar(`select (r.per_eur = h.cop_per_eur)::text
+              from public.household_rates r join public.households h on h.id = r.household_id
+             where r.household_id='${HH2}' and r.currency='COP'`) === "true",
+    "households.cop_per_eur carries a default, so every household has one");
+  check("a household whose rate is not usable gets no invented pair",
+    (() => {
+      // usd_per_eur is NOT NULL with a default, so the unusable case that can
+      // actually occur is zero, not null. A zero rate would divide an amount
+      // by nothing, so it must not be copied into the registry.
+      run(`insert into public.households (id, name, invite_code, usd_per_eur, cop_per_eur)
+           values ('33333333-3333-3333-3333-333333333333', 'No Rates', 'norate99', 0, 4600)`);
+      psql(["-q", "-f", path.join(MIGRATIONS, "20261209180000_reversals_and_rates.sql")]);
+      const usd = scalar(`select count(*) from public.household_rates
+                           where household_id='33333333-3333-3333-3333-333333333333'
+                             and currency='USD'`);
+      const cop = scalar(`select count(*) from public.household_rates
+                           where household_id='33333333-3333-3333-3333-333333333333'
+                             and currency='COP'`);
+      return usd === "0" && cop === "1";
+    })(),
+    "an unusable rate must stay missing rather than become a guess");
+
+  check("re-running the migration does not overwrite an edited rate",
+    (() => {
+      run(`update public.household_rates set per_eur = 1.5
+            where household_id='${HH1}' and currency='USD'`);
+      psql(["-q", "-f", path.join(MIGRATIONS, "20261209180000_reversals_and_rates.sql")]);
+      const after = scalar(`select per_eur::text from public.household_rates
+                             where household_id='${HH1}' and currency='USD'`);
+      run(`update public.household_rates set per_eur = 1.08
+            where household_id='${HH1}' and currency='USD'`);
+      return after === "1.5";
+    })(),
+    "a household that has since corrected its rate must keep the correction");
+
+  check("adding a pair is ONE insert",
+    expectFail(`insert into public.currencies (code, name, decimals, round_up_to)
+                values ('KES', 'Kenyan shilling', 2, 0.01);
+                insert into public.household_rates (household_id, currency, per_eur)
+                values ('${HH1}', 'KES', 147.0)`) === null);
+  check("a non-positive rate is refused",
+    (expectFail(`insert into public.household_rates (household_id, currency, per_eur)
+                 values ('${HH1}', 'GBP', 0)`) || "").includes("household_rates_positive"),
+    "a zero rate would divide an amount by nothing");
+  check("a currency outside the registry is refused",
+    (expectFail(`insert into public.household_rates (household_id, currency, per_eur)
+                 values ('${HH1}', 'XXX', 2)`) || "").length > 0);
+  check("rates are household-scoped",
+    scalar(`select count(*) from pg_policy p join pg_class c on c.oid=p.polrelid
+             where c.relname='household_rates'`) === "4");
+  check("no expense was touched by any of this",
+    scalar(`select count(*) from public.expenses where rate_used is null`) === "0",
+    "every expense keeps the rate that applied when it was written");
+}
+
+console.log("\n-- Phase 3: import health is actionable --");
+{
+  run(`insert into public.email_import_connections (user_id, provider, alias_token)
+       values ('${U1}', 'wise_email', 'tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaa')`);
+  const conn = scalar(`select id::text from public.email_import_connections limit 1`);
+  run(`insert into public.email_import_messages
+        (connection_id, user_id, household_id, source, provider_message_id,
+         received_at, status, skip_reason)
+       select '${conn}', '${U1}', '${HH1}', 'gmail', 'h' || g::text, now(),
+              (array['imported','unparsed','unparsed','failed'])[g],
+              (array[null,'wise_marketing','parser_awaiting_samples','db_500'])[g]
+         from generate_series(1,4) g`);
+  check("the view groups by what happened",
+    Number(scalar(`select count(*) from public.import_health
+                    where household_id='${HH1}'`)) >= 3);
+  check("marketing is NOT actionable",
+    scalar(`select actionable::text from public.import_health
+             where detail='wise_marketing'`) === "false",
+    "an error list full of newsletters is one nobody reads");
+  check("an unknown template IS actionable",
+    scalar(`select actionable::text from public.import_health
+             where detail='parser_awaiting_samples'`) === "true");
+  check("a failure IS actionable",
+    scalar(`select actionable::text from public.import_health
+             where detail='db_500'`) === "true");
+  check("an imported message is not in the actionable list",
+    scalar(`select actionable::text from public.import_health
+             where status='imported'`) === "false");
+  check("the view runs as the caller, so RLS still applies",
+    scalar(`select count(*) from pg_class c
+             where c.relname = 'import_health'
+               and c.reloptions::text like '%security_invoker=true%'`) === "1");
+  check("anon cannot read it",
+    scalar(`select count(*) from information_schema.role_table_grants
+             where table_name='import_health' and grantee='anon'`) === "0");
+}
+
 console.log("\n-- existing financial data is untouched --");
 {
   check("every pre-existing expense still reads as spend",

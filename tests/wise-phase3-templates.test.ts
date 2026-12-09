@@ -1,0 +1,244 @@
+// Wise templates added in Phase 3: ATM withdrawal, refund, cancellation,
+// cashback, and telling marketing from a parser failure.
+//
+//   node --experimental-strip-types tests/wise-phase3-templates.test.ts
+//
+// PROVENANCE. Every wording asserted here was read from the live mailbox on
+// 2026-12-09 — the parser's own header forbids inventing a template, and that
+// rule is the reason this file exists rather than a set of guesses. The
+// STRUCTURE is real; the merchants, amounts and places are not. Nothing in
+// this repository should carry a record of what someone actually bought.
+//
+// The templates, as Wise writes them:
+//
+//   withdrawal   "You withdrew <merchant amount> at <place>."
+//                "And you used <account amount> from your account."
+//   refund       "<merchant> refunded you <amount>."
+//                "It's back in your account and ready to use."
+//   cancelled    "<merchant> cancelled your payment of <merchant amount>."
+//                "The money is back in your account and ready to use."
+//   cashback     "You've received cashback for <month>."
+//                "Here's what we've paid you:"  * <amount>
+//                "Your annualised cashback rates are:"  * EUR: 1.2%
+//
+// The cancellation is the one with teeth: its amount is in the MERCHANT's
+// currency and the mail never says what came back to the account, so it must
+// not be converted — it is emitted as a reversal for the engine to match.
+
+import {
+  wiseEmailParser, cashbackAmounts, isMarketingSender, parseCurrency, messageText,
+} from "../supabase/functions/_shared/parse-wise-email.ts";
+import { classifyNormalized } from "../supabase/functions/_shared/import-core.ts";
+import type { InboundMessage } from "../supabase/functions/_shared/inbound-types.ts";
+
+let pass = 0, fail = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+  if (ok) { pass++; console.log("  PASS  " + name); }
+  else { fail++; console.log("  FAIL  " + name + (detail ? "  -> " + detail : "")); }
+};
+
+const msg = (body: string, over: Partial<InboundMessage> = {}): InboundMessage => ({
+  from: "Wise <noreply@wise.com>",
+  to: "someone@example.test",
+  subject: "A Wise notification",
+  text: body,
+  html: null,
+  rfcMessageId: "<test@wise.com>",
+  receivedAt: "2026-12-08T10:00:00.000Z",
+  ...over,
+} as InboundMessage);
+
+// Wise wraps its emails in table pipes; messageText() sees exactly this.
+const wrapped = (lines: string[]) =>
+  " Wise. Your account for the world's money\n\n| |\n\n| Hello Someone, |\n\n" +
+  lines.map((l) => `| ${l} |`).join("\n") +
+  "\n\n| Thanks, |\n| The Wise team |\n";
+
+// ---------------------------------------------------------------------------
+
+console.log("-- ATM withdrawal --");
+{
+  const out = wiseEmailParser.parse(msg(wrapped([
+    "# You withdrew 1,000,000 COP at Calle Falsa 123 Medell.",
+    "And you used 240.00 EUR from your account.",
+    "Want to see all your transactions in one place? Just log back into your account.",
+  ])));
+  check("it parses", out.ok === true, JSON.stringify(out));
+  if (out.ok) {
+    const t = out.transaction;
+    check("the amount stored is what left the ACCOUNT",
+      t.amount.value === 240 && t.amount.currency === "EUR",
+      "not the 1,000,000 COP the machine dispensed");
+    check("the machine's own amount is kept as metadata",
+      t.merchantAmount?.value === 1000000 && t.merchantAmount?.currency === "COP");
+    check("the place becomes the merchant", t.merchant === "Calle Falsa 123 Medell");
+    check("it is an ATM withdrawal", t.kind === "atm_withdrawal");
+    check("direction is out", t.direction === "out" && t.status === "completed");
+  }
+  check("the legacy path refuses it rather than booking cash as spend",
+    out.ok === true &&
+      classifyNormalized(out.transaction).reason === "kind_needs_engine_atm_withdrawal",
+    "an expense row has no transfer flag, so importing it there would be wrong");
+}
+
+console.log("\n-- refund --");
+{
+  const out = wiseEmailParser.parse(msg(wrapped([
+    "# Tram Company refunded you 27.30 EUR.",
+    "It's back in your account and ready to use.",
+  ])));
+  check("it parses", out.ok === true, JSON.stringify(out));
+  if (out.ok) {
+    const t = out.transaction;
+    check("the merchant is read", t.merchant === "Tram Company");
+    check("the amount is the one that came back", t.amount.value === 27.3);
+    check("it is a refund, incoming", t.kind === "refund" && t.direction === "in");
+    check("no reversal lookup is needed",
+      t.reversalOf === undefined,
+      "the mail says it is back in the account, so the amount is already the account's");
+  }
+  check("the legacy path skips it as incoming, exactly as before",
+    out.ok === true && classifyNormalized(out.transaction).reason === "incoming");
+}
+
+console.log("\n-- cancelled payment --");
+{
+  const out = wiseEmailParser.parse(msg(wrapped([
+    "Taxi App cancelled your payment of 1,565 KES.",
+    "The money is back in your account and ready to use. But there's a chance the merchant may still claim this payment.",
+  ])));
+  check("it parses", out.ok === true, JSON.stringify(out));
+  if (out.ok) {
+    const t = out.transaction;
+    check("the merchant is read", t.merchant === "Taxi App");
+    check("the amount is read in the merchant's currency",
+      t.amount.value === 1565 && t.amount.currency === "KES");
+    check("it is flagged as a reversal",
+      !!t.reversalOf && t.reversalOf.amount.currency === "KES" &&
+      t.reversalOf.amount.value === 1565,
+      "the mail never says what came back to the account, so it must be matched");
+    check("it is a refund, incoming", t.kind === "refund" && t.direction === "in");
+  }
+}
+
+console.log("\n-- cashback --");
+{
+  const body = wrapped([
+    "# You’ve received cashback for November.",
+    "Here's what we've paid you:",
+  ]) + "\n| * 0.82 EUR |\n| Your annualised cashback rates are: |\n| * EUR: 1.2% |\n";
+  const out = wiseEmailParser.parse(msg(body));
+  check("it parses", out.ok === true, JSON.stringify(out));
+  if (out.ok) {
+    const t = out.transaction;
+    check("the paid amount is read", t.amount.value === 0.82 && t.amount.currency === "EUR");
+    check("it is cashback, incoming", t.kind === "cashback" && t.direction === "in");
+  }
+  check("the RATE line is not read as an amount",
+    !out.ok || out.transaction.amount.value !== 1.2,
+    "'* EUR: 1.2%' sits right below and looks almost identical");
+
+  check("the section boundary is what keeps them apart",
+    cashbackAmounts(
+      "Here's what we've paid you:\n* 0.82 EUR\nYour annualised cashback rates are:\n* EUR: 1.2%",
+    ).length === 1);
+  check("a curly apostrophe works as well as a straight one",
+    cashbackAmounts(
+      "Here’s what we’ve paid you:\n* 3.40 USD\nYour annualised cashback rates are:\n* USD: 2%",
+    ).length === 1);
+
+  const multi = wiseEmailParser.parse(msg(wrapped([
+    "# You've received cashback for November.",
+    "Here's what we've paid you:",
+  ]) + "\n| * 0.82 EUR |\n| * 1.40 USD |\n| Your annualised cashback rates are: |\n| * EUR: 1.2% |\n"));
+  check("several currencies in one mail is reported, not guessed at",
+    multi.ok === false && multi.detail === "cashback_multiple_currencies",
+    "summing across currencies is nonsense and picking one is arbitrary");
+}
+
+console.log("\n-- the original card payment still parses --");
+{
+  const out = wiseEmailParser.parse(msg(wrapped([
+    "# You spent 71,362 COP at Corner Shop.",
+    "This used 19.76 EUR from your Wise account.",
+  ])));
+  check("unchanged by the new templates", out.ok === true);
+  if (out.ok) {
+    check("still a purchase with the account amount",
+      out.transaction.amount.value === 19.76 &&
+      out.transaction.merchantAmount?.value === 71362);
+    check("kind is purchase or unset, so the legacy path still imports it",
+      (out.transaction.kind ?? "purchase") === "purchase" &&
+      classifyNormalized(out.transaction).action === "import",
+      "this is the regression that would break the working importer");
+  }
+}
+
+console.log("\n-- marketing is not a parser failure --");
+{
+  const out = wiseEmailParser.parse(msg(
+    "Turn on Interest to boost your money while sending and spending it",
+    { from: "Wise <noreply@info.wise.com>", subject: "Ready to earn a return?" },
+  ));
+  check("it is recognised as Wise", wiseEmailParser.recognises(msg("x", {
+    from: "Wise <noreply@info.wise.com>",
+  })) === true);
+  check("but reported as not a transaction",
+    out.ok === false && out.reason === "not_a_transaction" && out.detail === "wise_marketing",
+    "an error list full of newsletters is one nobody reads");
+  check("the marketing subdomains are recognised",
+    isMarketingSender("noreply@info.wise.com") &&
+    isMarketingSender("x@news.bank.example") &&
+    !isMarketingSender("noreply@wise.com"),
+    "transaction mail comes from the bare domain");
+
+  const unknown = wiseEmailParser.parse(msg(
+    "Something entirely new happened to your account.",
+    { from: "Wise <noreply@wise.com>" },
+  ));
+  check("an unknown TRANSACTIONAL wording is still an unparsed message",
+    unknown.ok === false && unknown.reason === "unparsed" &&
+    unknown.detail === "parser_awaiting_samples",
+    "that is the list worth looking at");
+}
+
+console.log("\n-- currencies the hardcoded list had never met --");
+{
+  check("KES is read", parseCurrency("1,950 KES") === "KES");
+  check("a code beside the amount is read even if unlisted",
+    parseCurrency("500 XOF") === "XOF");
+  check("a capitalised word in prose is NOT read as a currency",
+    parseCurrency("THE money is back in your account") === null,
+    "only a code adjacent to a number counts");
+  check("an explicit known code still wins over a symbol",
+    parseCurrency("COP$ 45.000 COP") === "COP");
+  check("a bare symbol is still ambiguous and still refused",
+    parseCurrency("$45.00") === null,
+    "$ is USD or COP and guessing it mis-currencies a whole expense");
+}
+
+console.log("\n-- the wrapped-table shape Wise actually sends --");
+{
+  check("pipes and markdown headings do not reach the merchant",
+    (() => {
+      const out = wiseEmailParser.parse(msg(wrapped([
+        "# Corner Shop refunded you 5.00 EUR.",
+      ])));
+      return out.ok === true && out.transaction.merchant === "Corner Shop";
+    })());
+  check("an HTML-only message is reduced and parsed",
+    (() => {
+      const out = wiseEmailParser.parse(msg("", {
+        text: null,
+        html: "<h1>You withdrew 100.000 COP at Banco Centro.</h1>" +
+              "<p>And you used 24.00 EUR from your account.</p>",
+      }));
+      return out.ok === true && out.transaction.amount.value === 24 &&
+        out.transaction.kind === "atm_withdrawal";
+    })());
+  check("messageText prefers the plain part when both exist",
+    messageText(msg("plain wins", { html: "<p>html loses</p>" })) === "plain wins");
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

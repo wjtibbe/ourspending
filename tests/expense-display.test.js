@@ -11,7 +11,8 @@
 // stored figure is shown -- never recomputed. Only a genuine third currency
 // goes through the app's normal EUR-based conversion.
 
-const { expenseDisplayAmounts } = require("../expense-display.js");
+const D = require("../expense-display.js");
+const { expenseDisplayAmounts } = D;
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail = "") => {
@@ -111,6 +112,36 @@ console.log("\n-- existing Spotify/manual-expense behaviour is unchanged --");
     diffCur.primary === fmt(ceilCur(fromEUR(9.99, "COP"), "COP"), "COP") && dispCalls === 1);
   check("secondary shows the original stored currency/amount",
     diffCur.secondary === "€ 9.99");
+}
+
+console.log("\n-- what counts as spending --");
+{
+  const { countsAsSpending, spendingRows, netTotalEUR } = D;
+  check("an ordinary expense counts", countsAsSpending({ amount_eur: 10 }));
+  check("a row from before is_transfer existed still counts",
+    countsAsSpending({ amount_eur: 10, is_transfer: undefined }) &&
+    countsAsSpending({ amount_eur: 10, is_transfer: null }),
+    "every historical row must keep meaning what it has always meant");
+  check("a transfer does not count",
+    !countsAsSpending({ amount_eur: 400, is_transfer: true }));
+
+  const rows = [
+    { amount_eur: 25.5, is_transfer: false },
+    { amount_eur: 400, is_transfer: true },   // a card repayment
+    { amount_eur: -5.5, is_transfer: false }, // a refund
+    { amount_eur: -0.82, is_transfer: false } // cashback
+  ];
+  check("the transfer is left out of the rows a total is built from",
+    spendingRows(rows).length === 3);
+  check("refunds and cashback subtract, with no special case",
+    Math.abs(netTotalEUR(rows) - 19.18) < 1e-9, String(netTotalEUR(rows)));
+  check("counting the card repayment would nearly treble the total",
+    Math.abs(rows.reduce((a, r) => a + r.amount_eur, 0) - 419.18) < 1e-9,
+    "the purchases it pays for were already counted when the card was used");
+  check("a malformed amount does not poison the total",
+    netTotalEUR([{ amount_eur: "nonsense" }, { amount_eur: 5 }]) === 5);
+  check("no rows is zero, not NaN",
+    netTotalEUR([]) === 0 && netTotalEUR(null) === 0);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

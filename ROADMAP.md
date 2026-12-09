@@ -1,8 +1,9 @@
 # OurSpending — multi-source financial integration roadmap
 
-**Status: Phases 0, 1 and 2 are COMPLETE and in production. Phase 3 is next.**
-Phase 2's engine is deployed but switched OFF behind `RECONCILE_ENABLED`; see
-"Phase 2 progress" in the status log and RUNBOOK.md step 10.
+**Status: Phases 0–3 are COMPLETE and in production. Phase 4 is next.**
+The reconciliation engine is deployed but switched OFF behind
+`RECONCILE_ENABLED`; see "Phase 3 progress" in the status log and RUNBOOK.md
+step 10 for the switch-on procedure and the rollback.
 
 This file is the persistent plan. It exists so a future Claude Code session can
 pick up development without re-deriving context. Read it first, then
@@ -452,6 +453,7 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 1 | Schema + backfill done; UI pending | 2026-12-09 | **1278 passed, 0 failed** (+37 accounts backfill, +4 replay) | See "Phase 1 progress" |
 | 1 | **COMPLETE** | 2026-12-09 | **1402 passed, 0 failed** (+124 on the previous row) | `account_cards`, the currency/rate registry and the Settings → Accounts UI. New: `tests/i18n.test.js`. See "Phase 1 progress" |
 | 2 | **COMPLETE** | 2026-12-09 | **1629 passed, 0 failed** (+227) | `transaction_events`, the matching engine and the review queue. Deployed OFF behind `RECONCILE_ENABLED`. New: `tests/reconciliation.test.ts`, `tests/reconcile-import.test.ts`, `tests/reconciliation-schema.test.js`. See "Phase 2 progress" |
+| 3 | **COMPLETE** | 2026-12-09 | **1791 passed, 0 failed** (+162) | Wise/Gmail on the engine, four new templates read from real mail, the review-queue screen, import health, dynamic rate pairs. Still OFF. New: `tests/wise-phase3-templates.test.ts`, `tests/phase3-import-paths.test.ts`. See "Phase 3 progress" |
 
 ### Phase 1 progress
 
@@ -531,6 +533,86 @@ receive it. Until that move happens, adding a currency is one INSERT for
 everything except its exchange rate, which still needs the pair in
 `households`. Phase 2 touches that write path anyway, which is where this
 belongs.
+
+### Phase 3 progress
+
+**The parser, written against real mail.** The file's own header forbids
+inventing a template, so the four new ones were read from the live mailbox on
+2026-12-09 before a line was written:
+
+| template | wording | becomes |
+|---|---|---|
+| ATM withdrawal | "You withdrew 1,034,900 COP at …" / "And you used 277.33 EUR from your account." | `atm_withdrawal`, a transfer to cash |
+| Refund | "OVpay refunded you 27.30 EUR." | `refund`, a negative expense |
+| Cancelled payment | "Uber cancelled your payment of 1,565 KES." | a **reversal** — see below |
+| Cashback | "You've received cashback for November." + the paid list | `cashback`, kept distinct from a refund |
+
+`tests/wise-phase3-templates.test.ts` records the structure and invents the
+merchants and amounts: nothing in this repository should carry a record of
+what someone actually bought.
+
+**Marketing is no longer a parser failure.** Wise sends newsletters from
+`info.wise.com`, which `isWiseSender` accepts because it genuinely is Wise.
+They were landing as `unparsed`, which is how "72 messages the parser could
+not read" came to mean almost nothing. They are now `not_a_transaction`, and
+`import_health` separates what needs a person from what does not.
+
+**The cancellation is the one with teeth.** It states the MERCHANT's amount
+("1,565 KES") and never says what returned to the account. Converting that at
+today's rate would reverse a different number from the one that was taken, so
+the engine finds the original purchase — matched on the merchant amount, the
+only thing both mails agree on — and mirrors its own euro figure, negated.
+The pair nets to exactly zero, the original row is untouched, and no
+historical rate is recomputed. With no match it goes to the review queue
+rather than being guessed at, and a purchase already reversed is never
+offered twice.
+
+**The decisions taken in this phase:**
+
+* **ATM withdrawals are transfers to cash**, not consumption. This reverses
+  what Phase 2 documented. The money has left the bank but has not been spent
+  on anything yet; it is spent later, in shops that send no notification.
+  Counting the withdrawal as consumption gets the running total right only by
+  accident and gets every category wrong.
+* **Cashback has its own spend effect.** It reduces the net total like a
+  refund, but it is not a refund of anything — it is earned on a balance and
+  belongs to no shop. Folding the two together would make "how much did that
+  shop give back" unanswerable.
+* **Refunds are negative expenses.** `expenses.amount_orig` has no positivity
+  constraint, so every existing total, filter and chart subtracts them with
+  no special case.
+
+**Both paths are tested on the same messages.** The riskiest property of this
+phase is not that the engine works; it is that the OLD path still behaves
+exactly as it did, because that is what is running in production and the new
+templates changed what the parser hands it.
+`tests/phase3-import-paths.test.ts` runs every case twice, flag off and flag
+on, and asserts both answers. With the flag off, a kind the legacy row cannot
+represent is SKIPPED with a reason rather than flattened into spend — an ATM
+withdrawal booked as consumption would be exactly the error the kinds exist
+to prevent.
+
+**The app.** Transfers are excluded from every total (dashboard, split,
+budgets) and still shown in the list with a badge, because hiding money that
+moved is worse than showing it. Negative rows render in green. Settings →
+Imports holds the review queue and the import health list; the queue is
+designed to be empty, and renders as a single reassuring line when it is.
+
+**Dynamic rate pairs.** `household_rates` is now seeded from the two legacy
+columns and is the source of truth for converting NEW transactions. Adding a
+currency is two INSERTs (RUNBOOK step 11). Historical immutability does not
+depend on this at all: every expense stores the `rate_used` that applied when
+it was written, and nothing recomputes it.
+
+**Still OFF.** `RECONCILE_ENABLED` is unset. RUNBOOK step 10 now has the full
+switch-on procedure, a before/after table, the first-hour queries and the
+rollback.
+
+**Known, not fixed:** `supabase/functions/inbound-email/index.ts` fails
+`deno check` on an unrelated `crypto.subtle.importKey` overload. It predates
+this phase, is not in CI's check list and is not deployed — the Resend
+webhook path is dormant. Left alone rather than touched in a phase that is
+about something else.
 
 ### Phase 2 progress
 

@@ -26,6 +26,7 @@ import {
   isTransferKind,
   spendEffect,
   signedAmount,
+  reducesSpending,
   counterpartAccountId,
   normalizeMerchant,
   merchantSimilarity,
@@ -168,15 +169,23 @@ console.log("\n-- what a movement means for spending --");
   check("an account-to-account transfer is excluded",
     spendEffect("transfer", "out") === "excluded");
   check("a refund reduces spending", spendEffect("refund", "in") === "refund");
-  check("cashback reduces spending", spendEffect("cashback", "in") === "refund");
   check("a reversed purchase reduces spending", spendEffect("purchase", "in") === "refund");
-  check("an ATM withdrawal IS spend, not a transfer",
-    spendEffect("atm_withdrawal", "out") === "spend" && !isTransferKind("atm_withdrawal"),
-    "nothing observes the cash being spent, so the withdrawal is the only record of it");
+  check("cashback reduces spending but is NOT a refund",
+    spendEffect("cashback", "in") === "cashback" && reducesSpending("cashback", "in"),
+    "it is earned on a balance and belongs to no shop, so 'what did that " +
+    "shop give back' stays answerable");
+  check("an ATM withdrawal is a transfer, not consumption",
+    spendEffect("atm_withdrawal", "out") === "excluded" && isTransferKind("atm_withdrawal"),
+    "the cash has left the bank but has not been spent on anything yet");
   check("a fee is spend", spendEffect("fee", "out") === "spend");
   check("every declared kind has an effect",
     EVENT_KINDS.every((k: EventKind) =>
-      ["spend", "refund", "excluded"].includes(spendEffect(k, "out"))));
+      ["spend", "refund", "cashback", "excluded"].includes(spendEffect(k, "out"))));
+  check("only refunds and cashback reduce spending",
+    EVENT_KINDS.filter((k: EventKind) => reducesSpending(k, "out")).sort().join(",") ===
+      "cashback,refund" &&
+    !reducesSpending("atm_withdrawal", "out") && !reducesSpending("purchase", "out"),
+    "a withdrawal moves money; it does not give any back");
   check("a refund is stored negative, a purchase positive",
     signedAmount(9.99, "refund", "in") === -9.99 && signedAmount(9.99, "purchase", "out") === 9.99);
   check("the sign comes from the kind, not from the caller's sign",
@@ -191,6 +200,19 @@ console.log("\n-- what a movement means for spending --");
     counterpartAccountId("card_repayment", ACC, accounts) === CARD_ACC);
   check("a purchase names no counterpart",
     counterpartAccountId("purchase", ACC, accounts) === null);
+  check("an ATM withdrawal names the household's cash account",
+    counterpartAccountId("atm_withdrawal", ACC, [
+      ...accounts,
+      { id: "acc-cash", householdId: HH, settlesToAccountId: null, kind: "cash" },
+    ]) === "acc-cash");
+  check("with no cash account, the counterpart is simply unknown",
+    counterpartAccountId("atm_withdrawal", ACC, accounts) === null,
+    "the withdrawal is still excluded from spend; it just has nowhere to point");
+  check("an archived cash account is not used",
+    counterpartAccountId("atm_withdrawal", ACC, [
+      ...accounts,
+      { id: "acc-cash", householdId: HH, settlesToAccountId: null, kind: "cash", active: false },
+    ]) === null);
   check("two cards settling to one account leave the counterpart unknown",
     counterpartAccountId("card_repayment", ACC, [
       ...accounts,

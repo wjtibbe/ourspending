@@ -316,29 +316,49 @@ Afterwards, check `supabase/ledger_status.sql` for rows stuck at `received` or
 
 ---
 
-## What "done" looks like
-
-* `gmail_cron_health()` → `ready: true`, one job, `0 * * * *`
-* Gmail imports appear without pressing Sync now
-* A late-evening purchase lands on the correct local calendar day
-* `supabase/ledger_status.sql` shows no rows stuck at `received` / `failed`
-* Three cron jobs total: `gmail-hourly-sync`, `purge-email-raw-content`,
-  `purge-email-import-oauth-states`
-* No message bodies left past expiry (the count in step 6b is 0)
-* If there was an outage: nothing missing from the gap — step 9
-* The reconciliation engine is deployed and OFF unless you turned it on — step 10
-
----
-
-## Step 10 — the reconciliation engine (Phase 2), when you want it on
+## Step 10 — switching the reconciliation engine on (Phases 2–3)
 
 The engine is deployed but **off**. Nothing routes through it until
 `RECONCILE_ENABLED` is set on the Edge Functions, and unsetting it puts the
 previous import path straight back — there is no data to migrate either way,
-because every `transaction_events` row the engine writes is additive and
-inert when the flag is off.
+because every `transaction_events` row is additive and inert while the flag
+is off.
 
-Turn it on:
+### What changes when you turn it on
+
+| | flag off (today) | flag on |
+|---|---|---|
+| Card payment | one expense | one expense **and** one event |
+| ATM withdrawal | skipped | a transfer into your cash account, excluded from spend |
+| Refund | skipped | a negative expense, reducing the total |
+| Cancelled payment | skipped | reverses the original, mirroring its own euro amount |
+| Cashback | skipped | a negative expense, kept distinct from a refund |
+| Newsletters | skipped as not a transaction | unchanged |
+| Duplicate email | refused by the ledger claim | refused by the claim **and** a unique index |
+
+The skipped rows are **not** retroactively imported. Turning the flag on
+changes what happens to mail that arrives *after* it, which is the point: no
+historical transaction is touched.
+
+### Before you switch it on
+
+1. **Add your accounts** under Settings → Accounts & cards. An ATM withdrawal
+   needs a `cash` account to move money into, and a credit card needs to name
+   the account that settles it. Without them the import still works; the
+   withdrawal simply records no counterpart.
+2. **Check the review queue is reachable**: Settings → Imports. It should say
+   nothing needs your attention.
+3. **Write down today's total.** The next step compares against it.
+
+```sql
+-- The number to compare against afterwards.
+select count(*)                                   as expenses,
+       round(sum(amount_eur), 2)                  as total_eur,
+       count(*) filter (where is_transfer)        as transfers
+  from public.expenses;
+```
+
+### Switching it on
 
     Supabase Dashboard -> Project Settings -> Edge Functions -> Secrets
       RECONCILE_ENABLED = 1
@@ -348,7 +368,9 @@ being absent, leaves the old path in charge — a flag that failed open would
 make a misspelling a silent cutover.
 
 Then redeploy the functions (or wait for the next deploy) so they pick the
-secret up, and watch the first hour:
+secret up.
+
+### The first hour
 
 ```sql
 -- What the engine decided, newest first.
@@ -361,35 +383,112 @@ select source, confidence, kind, match_method, needs_review, review_reason,
 -- The queue: observations it refused to decide on its own.
 select * from public.transaction_review_queue order by created_at desc;
 
--- The number that matters. Before and after should both be 0.
-select count(*) as expenses_without_account
-  from public.expenses where account_id is null;
+-- Nothing historical moved. Both numbers must match what you wrote down,
+-- plus whatever genuinely arrived since.
+select count(*) as expenses, round(sum(amount_eur), 2) as total_eur
+  from public.expenses;
+
+-- No expense may be left unattributed or unverified.
+select count(*) filter (where account_id is null)  as no_account,
+       count(*) filter (where verification is null) as no_verification
+  from public.expenses;
 ```
 
-What you should see with one source running (Wise email): every event
-`match_method = 'new'`, `needs_review = false`, one expense each — i.e.
-exactly what the old path produced. Cross-source linking only starts to
-happen once a second source exists, which is Phase 4 (Apple Pay) and Phase 5
-(statements).
+With one source running (Wise email), expect every event to read
+`match_method = 'new'`, `needs_review = false`, one expense each — the same
+rows the old path produced, plus the kinds it used to skip. Cross-source
+linking only begins once a second source exists, which is Phase 4 (Apple Pay)
+and Phase 5 (statements).
 
-Turn it off: delete the secret and redeploy. Events already written stay;
-they are read by nothing while the flag is off.
+### Rolling back
+
+Delete the `RECONCILE_ENABLED` secret and redeploy. That is the whole
+procedure. Events already written stay and are read by nothing while the flag
+is off; expenses the engine created remain, because they are real
+transactions — deleting them would lose money that genuinely moved.
+
+If you want the engine's rows gone as well — only sensible immediately after
+a switch-on you are abandoning:
+
+```sql
+-- Look first.
+select e.id, e.spent_on, e.note, e.amount_eur, e.is_transfer
+  from public.expenses e
+  join public.transaction_events t on t.expense_id = e.id
+ where t.created_at > '<the moment you switched it on>';
+
+-- Then, only if that list is what you expect:
+-- delete from public.expenses where id in (…ids from above…);
+```
 
 ### If the queue fills up
 
 A row in `transaction_review_queue` is an observation the engine would not
-guess about. `review_reason` says why:
+guess about. Settings → Imports shows each with its reason and, where there
+is one, the transaction it might be. `review_reason` says why:
 
 | reason | meaning | what to do |
 |---|---|---|
-| `fuzzy_candidate` | Looks like `suggested_expense_id` but the amount or merchant drifted — a pre-authorisation and its settlement, usually. | Decide: link it, or let it become its own expense. |
+| `fuzzy_candidate` | Looks like `suggested_expense_id` but the amount or merchant drifted — a pre-authorisation and its settlement, usually. | Link it, or say they are separate. |
 | `ambiguous_candidates` | Several equally good matches that are not interchangeable. | Pick one. |
-| `unknown_account` | A settled line naming an account that is not set up. | Add the account in Settings → Accounts, then reprocess. |
-| `unsupported_currency` | No rate for that currency. | Add the currency and its rate. |
+| `unknown_account` | A settled line naming an account that is not set up. | Add the account under Settings → Accounts & cards. |
+| `unsupported_currency` | No rate for that currency. | Add the currency and a rate (below). |
 | `missing_amount` | The source gave no usable amount. | Look at the source message. |
-| `stale_observed` | An Apple Pay tap no bank ever confirmed. | Confirm it happened, or discard. |
+| `reversal_target_not_found` | A cancellation whose original purchase is not in your history. | Acknowledge it; the amount is in the shop's currency and cannot be entered alone. |
+| `stale_observed` | An Apple Pay tap no bank ever confirmed. | Confirm it happened, or dismiss. |
 
-Until Phase 7 ships the screen for this, acting on a row means SQL: set
-`expense_id`, `reviewed_at` and `reviewed_by` to link it, or just the latter
-two to dismiss it. **Nothing is lost while a row sits here** — the
-observation is recorded; it is only the ledger entry that is waiting.
+**Nothing is lost while a row sits here.** The observation is recorded; it is
+only the ledger entry that is waiting.
+
+## Step 11 — adding a currency
+
+Since Phase 3 this is two inserts and no code change. `household_rates` is
+the source of truth for converting **new** transactions; every existing
+expense keeps the `rate_used` it was written with, so adding a pair can never
+restate history.
+
+```sql
+-- 1. The currency itself, if the registry does not have it yet.
+insert into public.currencies (code, name, decimals, round_up_to)
+values ('KES', 'Kenyan shilling', 2, 0.01)
+on conflict (code) do nothing;
+
+-- 2. Your household's rate for it.
+insert into public.household_rates (household_id, currency, per_eur)
+values ((select id from public.households limit 1), 'KES', 147.0)
+on conflict (household_id, currency) do update set per_eur = excluded.per_eur;
+```
+
+Note that a Wise card payment abroad is charged to the account in **EUR** —
+the foreign amount is metadata — so a trip to a new country usually needs no
+rate at all. A rate is needed when an account is actually *held* in that
+currency.
+
+## Step 12 — checking the import is healthy
+
+Settings → Imports lists what the email import did with every message,
+grouped by outcome, with the newsletters marked as not needing attention. The
+same thing in SQL:
+
+```sql
+select status, detail, message_count, actionable, last_seen
+  from public.import_health
+ order by actionable desc, message_count desc;
+```
+
+`actionable = true` is the list worth reading:
+`parser_awaiting_samples` means a wording the parser has not met, and any
+`failed` row means an import that errored and can be retried.
+
+## What "done" looks like
+
+* `gmail_cron_health()` → `ready: true`, one job, `0 * * * *`
+* Gmail imports appear without pressing Sync now
+* A late-evening purchase lands on the correct local calendar day
+* `supabase/ledger_status.sql` shows no rows stuck at `received` / `failed`
+* Three cron jobs total: `gmail-hourly-sync`, `purge-email-raw-content`,
+  `purge-email-import-oauth-states`
+* No message bodies left past expiry (the count in step 6b is 0)
+* If there was an outage: nothing missing from the gap — step 9
+* The reconciliation engine is deployed and OFF unless you turned it on — step 10
+* Settings → Imports shows no actionable warnings — step 12

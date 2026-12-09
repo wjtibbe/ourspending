@@ -1124,8 +1124,13 @@ function Dashboard({
   }, "⟳"), /*#__PURE__*/React.createElement("button", {
     style: {
       ...S.iconBtn,
+      // The `border` shorthand, not borderColor: S.iconBtn sets the
+      // shorthand, and React warns when a rerender swaps between the two
+      // forms for the same value -- which happens every time this tab is
+      // toggled. A console full of warnings is one where a real error is
+      // never noticed.
       ...(tab === "settings" ? {
-        borderColor: "var(--green)",
+        border: "1px solid var(--green)",
         color: "var(--green)"
       } : {})
     },
@@ -1217,6 +1222,7 @@ function Dashboard({
     categories: categories,
     accounts: accounts,
     cards: cards,
+    expenses: expenses,
     onReloadCategories: loadCategories,
     onSaveRates: saveRates,
     onSaveSource: saveSource,
@@ -1347,11 +1353,18 @@ function Overview({
       m
     });
   };
-  const total = monthExpenses.reduce((s, e) => s + Number(e.amount_eur), 0);
-  const sharedExp = monthExpenses.filter(e => e.kind === "shared");
+  // Totals are built from SPENDING only. A card repayment, a transfer or
+  // cash out of an ATM moved money between the household's own accounts and
+  // is not spending -- counting a card bill would count the same purchases a
+  // second time. Those rows stay in `monthExpenses`, and therefore in the
+  // list, because hiding money that moved is worse than showing it.
+  const monthSpend = window.ExpenseDisplay.spendingRows(monthExpenses);
+  const transferCount = monthExpenses.length - monthSpend.length;
+  const total = window.ExpenseDisplay.netTotalEUR(monthSpend);
+  const sharedExp = monthSpend.filter(e => e.kind === "shared");
   const sharedTotal = sharedExp.reduce((s, e) => s + Number(e.amount_eur), 0);
   const sharedPaid = [0, 1].map(p => sharedExp.filter(e => e.payer === p).reduce((s, e) => s + Number(e.amount_eur), 0));
-  const priv = ["p0", "p1"].map(k => monthExpenses.filter(e => e.kind === k).reduce((s, e) => s + Number(e.amount_eur), 0));
+  const priv = ["p0", "p1"].map(k => monthSpend.filter(e => e.kind === k).reduce((s, e) => s + Number(e.amount_eur), 0));
   const pct = v => total > 0 ? v / total * 100 : 0;
   let visible = monthExpenses;
   if (fKind === "shared") {
@@ -1471,7 +1484,15 @@ function Overview({
     style: S.heroLabel
   }, rangeMode ? t("total_for_period") : t("total_this_month"), displayCur), /*#__PURE__*/React.createElement("div", {
     style: S.heroAmount
-  }, disp(total)), /*#__PURE__*/React.createElement("div", {
+  }, disp(total)), transferCount > 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.heroLabel,
+      marginTop: 2,
+      opacity: 0.85
+    }
+  }, t("transfers_excluded", {
+    count: transferCount
+  })), /*#__PURE__*/React.createElement("div", {
     style: S.splitBar
   }, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -1628,12 +1649,27 @@ function Overview({
         fontWeight: 600,
         color: kindDot(e, colors)
       }
-    }, kindText(e, people)))), /*#__PURE__*/React.createElement("div", {
+    }, kindText(e, people)), e.is_transfer && /*#__PURE__*/React.createElement("span", {
+      style: {
+        ...S.chip,
+        padding: "1px 7px",
+        fontSize: 11,
+        color: "var(--muted)"
+      },
+      // Shown, not hidden: the money really did leave the account, and a
+      // row nobody can find is how someone concludes the app lost a payment.
+      title: t("transfer_hint")
+    }, t("transfer_badge")))), /*#__PURE__*/React.createElement("div", {
       style: {
         textAlign: "right"
       }
     }, /*#__PURE__*/React.createElement("div", {
-      style: S.expAmount
+      style: {
+        ...S.expAmount,
+        // A refund or cashback is stored negative, so it reads as money
+        // coming back rather than as a smaller purchase.
+        color: Number(e.amount_eur) < 0 ? "var(--green)" : undefined
+      }
     }, expenseAmountView(e).primary), expenseAmountView(e).secondary && /*#__PURE__*/React.createElement("div", {
       style: S.origTag
     }, expenseAmountView(e).secondary), confirmId === e.id ? /*#__PURE__*/React.createElement("div", {
@@ -2047,12 +2083,15 @@ function Budgets({
     return d;
   });
   const [editing, setEditing] = useState(false);
+  // Budgets measure spending, so transfers are excluded here for the same
+  // reason as on the dashboard: a card repayment is not a grocery bill.
+  const budgetRows = window.ExpenseDisplay.spendingRows(monthExpenses);
   const spentByCat = {};
-  monthExpenses.forEach(e => {
+  budgetRows.forEach(e => {
     spentByCat[e.category] = (spentByCat[e.category] || 0) + Number(e.amount_eur);
   });
   const totalBudget = Object.values(budgets).reduce((s, v) => s + v, 0);
-  const totalSpent = monthExpenses.reduce((s, e) => s + Number(e.amount_eur), 0);
+  const totalSpent = window.ExpenseDisplay.netTotalEUR(budgetRows);
   const save = () => {
     const b = {};
     budgetCategories(budgets).forEach(c => {
@@ -2176,6 +2215,7 @@ function SettingsPage({
   categories,
   accounts,
   cards,
+  expenses,
   onReloadCategories,
   onSaveRates,
   onSaveSource,
@@ -2378,6 +2418,17 @@ function SettingsPage({
   })) : /*#__PURE__*/React.createElement("div", {
     style: S.privacyNote
   }, t("no_household_yet")),
+  // ===== IMPORTS: REVIEW QUEUE + HEALTH =====
+  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_imports")), /*#__PURE__*/React.createElement(ReviewQueue, {
+    hhId: hhId,
+    user: user,
+    accounts: accounts || [],
+    expenses: expenses || [],
+    onChanged: onHouseholdChanged,
+    showToast: showToast
+  }), /*#__PURE__*/React.createElement(ImportHealth, {
+    hhId: hhId
+  })),
   // ===== ACCOUNTS & CARDS =====
   household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_accounts")), /*#__PURE__*/React.createElement(AccountsSettings, {
     hhId: hhId,
@@ -2883,6 +2934,302 @@ function GmailDisconnectModal({
     disabled: busy,
     onClick: onCancel
   }, t("cancel"))));
+}
+
+// ---------- Settings -> Imports: the review queue and import health ----------
+//
+// Phase 3. Two lists, both deliberately small.
+//
+// The review queue holds the observations reconciliation refused to decide on
+// its own. The whole design goal is that it is usually EMPTY: a person should
+// only be asked when the answer genuinely cannot be derived, so a queue that
+// fills up is a signal that a rule needs fixing, not a worklist to grind
+// through. That is why it renders as nothing at all when there is nothing to
+// do, rather than as an empty table with headings.
+//
+// Import health is the other half: "72 messages could not be parsed" is not
+// something anyone can act on. Grouped by what actually happened, with
+// newsletters marked as not actionable, it becomes a short list where every
+// line has a next step.
+
+const REVIEW_ICON = {
+  fuzzy_candidate: "🔍",
+  ambiguous_candidates: "🔀",
+  unknown_account: "🏦",
+  unsupported_currency: "💱",
+  missing_amount: "❓",
+  reversal_target_not_found: "↩️",
+  stale_observed: "⏳"
+};
+
+function ReviewQueue({
+  hhId,
+  user,
+  accounts,
+  expenses,
+  onChanged,
+  showToast
+}) {
+  const [rows, setRows] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const [open, setOpen] = useState(null);
+  const load = useCallback(async () => {
+    // Swallowed on purpose, like every other post-Phase-1 read: on a project
+    // where the migration has not been applied this relation does not exist,
+    // and PostgREST fails the whole request. A missing migration should cost
+    // a feature, not the Settings screen.
+    const {
+      data
+    } = await db.from("transaction_review_queue").select("*").eq("household_id", hhId).order("created_at", {
+      ascending: false
+    });
+    setRows(data || []);
+  }, [hhId]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Realtime: a sync that queues something should make it appear without a
+  // reload, the same way an imported expense does.
+  useEffect(() => {
+    const ch = db.channel("rq-" + hhId).on("postgres_changes", {
+      event: "*",
+      schema: "public",
+      table: "transaction_events"
+    }, load).subscribe();
+    return () => db.removeChannel(ch);
+  }, [hhId, load]);
+  const expenseById = {};
+  (expenses || []).forEach(e => expenseById[e.id] = e);
+  const accountById = {};
+  (accounts || []).forEach(a => accountById[a.id] = a);
+
+  // Marking an event reviewed never deletes it: the observation stays, which
+  // is what makes the decision auditable afterwards.
+  const resolve = (row, patch, okMsg) => {
+    setBusy(true);
+    setErr(null);
+    db.from("transaction_events").update({
+      ...patch,
+      needs_review: false,
+      reviewed_at: new Date().toISOString(),
+      reviewed_by: user.id
+    }).eq("id", row.id).then(({
+      error
+    }) => {
+      setBusy(false);
+      if (error) {
+        setErr(t("review_failed") + error.message);
+        return;
+      }
+      setOpen(null);
+      showToast(okMsg);
+      load();
+      if (onChanged) onChanged();
+    });
+  };
+
+  // "Same transaction": the event joins an expense that already exists, and
+  // no second ledger row is created.
+  const linkTo = (row, expenseId) => resolve(row, {
+    expense_id: expenseId,
+    match_method: "manual_link",
+    review_reason: null
+  }, t("review_linked"));
+
+  // "Not the same": nothing is linked. The event is marked seen so it leaves
+  // the queue; it is NOT turned into an expense here, because the amount an
+  // ambiguous event carries is exactly what could not be trusted.
+  const dismiss = row => resolve(row, {
+    review_reason: null
+  }, t("review_dismissed"));
+  if (!rows.length) {
+    return /*#__PURE__*/React.createElement("div", {
+      style: S.privacyNote
+    }, t("review_empty"));
+  }
+  const line = r => {
+    const cur = r.amount_currency;
+    const amount = window.Accounts.formatMoney(Number(r.amount_value), cur, CURRENCY_REGISTRY, numLocale());
+    const acct = r.account_id && accountById[r.account_id];
+    return [amount, r.merchant_raw, acct ? acct.label : null].filter(Boolean).join(" · ");
+  };
+  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("review_hint")), err && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, err), rows.map(r => /*#__PURE__*/React.createElement("div", {
+    key: r.id,
+    style: {
+      ...S.provCard,
+      padding: 12
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 10
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 18
+    }
+  }, REVIEW_ICON[r.review_reason] || "❓"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 0
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontWeight: 600,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, line(r)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)"
+    }
+  }, t("reason_" + r.review_reason))), /*#__PURE__*/React.createElement("button", {
+    style: S.miniBtn,
+    disabled: busy,
+    "aria-label": t("review_open_named", {
+      name: line(r)
+    }),
+    onClick: () => setOpen(r)
+  }, t("review_open"))))), open && /*#__PURE__*/React.createElement(ReviewModal, {
+    row: open,
+    suggestion: open.suggested_expense_id ? expenseById[open.suggested_expense_id] : null,
+    busy: busy,
+    onLink: id => linkTo(open, id),
+    onDismiss: () => dismiss(open),
+    onCancel: () => setOpen(null),
+    describe: line
+  }));
+}
+
+function ReviewModal({
+  row,
+  suggestion,
+  busy,
+  onLink,
+  onDismiss,
+  onCancel,
+  describe
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    style: S.modalWrap,
+    onClick: onCancel
+  }, /*#__PURE__*/React.createElement("div", {
+    style: S.modalCard,
+    onClick: e => e.stopPropagation()
+  }, /*#__PURE__*/React.createElement("h2", {
+    style: {
+      ...S.pageTitle,
+      marginTop: 0
+    }
+  }, t("review_title")), /*#__PURE__*/React.createElement("div", {
+    style: S.modalMeta
+  }, describe(row)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.privacyNote,
+      marginTop: 12
+    }
+  }, t("reason_help_" + row.review_reason)), suggestion ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("review_candidate")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.provCard,
+      padding: 10,
+      marginTop: 4
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontWeight: 600
+    }
+  }, suggestion.note || t("no_note")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)"
+    }
+  }, suggestion.spent_on + " · " + window.Accounts.formatMoney(Number(suggestion.amount_orig), suggestion.currency, CURRENCY_REGISTRY, numLocale()))), /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.primaryBtn,
+      opacity: busy ? 0.6 : 1
+    },
+    disabled: busy,
+    onClick: () => onLink(suggestion.id)
+  }, t("review_same")), /*#__PURE__*/React.createElement("button", {
+    style: S.ghostBtn,
+    disabled: busy,
+    onClick: onDismiss
+  }, t("review_different"))) :
+  // No candidate to offer: the only honest action here is to acknowledge
+  // it. Creating an expense from an event whose amount could not be
+  // trusted is exactly what the queue exists to prevent.
+  /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.primaryBtn,
+      opacity: busy ? 0.6 : 1
+    },
+    disabled: busy,
+    onClick: onDismiss
+  }, t("review_acknowledge")), /*#__PURE__*/React.createElement("button", {
+    style: S.ghostBtn,
+    disabled: busy,
+    onClick: onCancel
+  }, t("cancel")), /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("review_keeps_history"))));
+}
+
+// ---------- Import health ----------
+function ImportHealth({
+  hhId
+}) {
+  const [rows, setRows] = useState([]);
+  const load = useCallback(async () => {
+    const {
+      data
+    } = await db.from("import_health").select("*").eq("household_id", hhId);
+    setRows(data || []);
+  }, [hhId]);
+  useEffect(() => {
+    load();
+  }, [load]);
+  if (!rows.length) return null;
+
+  // Actionable first, then by how many. A newsletter count is context, not a
+  // task, so it sorts below the things that need a person.
+  const sorted = rows.slice().sort((a, b) => a.actionable === b.actionable ? Number(b.message_count) - Number(a.message_count) : a.actionable ? -1 : 1);
+  const actionable = sorted.filter(r => r.actionable);
+  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, actionable.length ? t("import_health_hint") : t("import_health_clean")), sorted.map((r, i) => /*#__PURE__*/React.createElement("div", {
+    key: i,
+    style: {
+      ...S.namesRow,
+      marginTop: 8,
+      opacity: r.actionable ? 1 : 0.6
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 15
+    }
+  }, r.actionable ? "⚠️" : "✓"), /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      fontSize: 13
+    }
+  }, t("detail_" + r.detail) === "detail_" + r.detail ? r.detail : t("detail_" + r.detail)), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600
+    }
+  }, r.message_count))));
 }
 
 // ---------- Settings -> Accounts & cards (Phase 1) ----------

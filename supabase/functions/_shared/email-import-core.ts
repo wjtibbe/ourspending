@@ -21,7 +21,8 @@ import type { InboundMessage } from "./inbound-types.ts";
 import { fingerprint, wiseEmailParser } from "./parse-wise-email.ts";
 import { retentionExpiry, sanitizeForRetention } from "./sanitize.ts";
 import {
-  classifyNormalized, createExpense, isContextFailure, q, resolveAccountId,
+  classifyForEngine, classifyNormalized, createExpense, isContextFailure, q,
+  resolveAccountId,
   resolveImportContext, resolveOccurredAt, safeError, type NormalizedTransaction,
 } from "./import-core.ts";
 import { categorizeTransaction, type AiClassifier } from "./merchant-categorization.ts";
@@ -317,8 +318,15 @@ export async function importClaimedMessage(db: Db, params: {
       occurred_at: resolveOccurredAt(tx, now).occurredAt,
     });
 
-    // ---- only completed outgoing spend becomes an expense ----
-    const classification = classifyNormalized(tx);
+    // ---- what may become a ledger row ----
+    //
+    // Two gates, because the two paths can represent different things. The
+    // legacy path has only positive, outgoing expense rows, so a refund, a
+    // withdrawal or cashback is skipped there and says why. The engine has
+    // signed amounts and a transfer flag, so it takes all of them.
+    const classification = reconcileEnabled()
+      ? classifyForEngine(tx)
+      : classifyNormalized(tx);
     if (classification.action === "skip") {
       await markMessage(db, rowId, { status: "skipped", skip_reason: classification.reason });
       return { outcome: "skipped", reason: classification.reason };
@@ -373,6 +381,10 @@ export async function importClaimedMessage(db: Db, params: {
         // resume that attempt instead of treating it as a second purchase.
         sourceEventId: rowId,
         confidence: "notified",
+        // What the parser established. Without this every template would
+        // import as a purchase, and an ATM withdrawal would be booked as
+        // consumption -- the exact error the kinds exist to prevent.
+        kind: tx.kind,
         // claimMessage() took this row before we got here, and the ledger's
         // unique index on provider_message_id means no second worker holds
         // it. That is exactly the guarantee the engine needs to finish a

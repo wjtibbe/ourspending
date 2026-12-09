@@ -127,8 +127,16 @@ const CURRENCY_SYMBOLS: Record<string, string> = {
  */
 export function parseCurrency(raw: string): string | null {
   if (typeof raw !== "string") return null;
-  const code = raw.toUpperCase().match(/\b(EUR|USD|COP|GBP|CHF|AUD|CAD|BRL|MXN|PEN|ARS)\b/);
+  const upper = raw.toUpperCase();
+  const code = upper.match(/\b(EUR|USD|COP|GBP|CHF|AUD|CAD|BRL|MXN|PEN|ARS|KES|UGX|TZS|ZAR|INR|JPY|SEK|NOK|DKK|PLN|CZK|HUF|RON|TRY|NZD|SGD|HKD|THB|IDR|PHP|VND|MYR|AED|ILS|CLP|UYU|BOB|CRC|GTQ|DOP|NGN|GHS|MAD|EGP)\b/);
   if (code) return code[1];
+  // A code this list has not met yet, but only when it sits directly beside
+  // the amount ("1,950 KES", "KES 1,950"). Restricting it to that position is
+  // what stops an ordinary capitalised word in the sentence -- "VAT", "ATM",
+  // "AND" -- being read as a currency. The registry still has the final say:
+  // an unknown code is held for review, never converted at a guessed rate.
+  const adjacent = upper.match(/\d[\d.,]*\s*([A-Z]{3})\b|\b([A-Z]{3})\s*\d/);
+  if (adjacent) return adjacent[1] ?? adjacent[2];
   for (const [symbol, iso] of Object.entries(CURRENCY_SYMBOLS)) {
     if (raw.includes(symbol)) return iso;
   }
@@ -285,24 +293,277 @@ function extractCompletedPayment(msg: InboundMessage): NormalizedTransaction | n
 // The parser
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Phase 3 templates — written against real mail, not invented
+// ---------------------------------------------------------------------------
+//
+// Every wording below was read from the live mailbox on 2026-12-09. The rule
+// this file opened with still stands: a template nobody has seen is not
+// written here, because a parser that looks finished and passes tests written
+// against the same invention is worse than one that says it cannot read
+// something.
+//
+// Wise writes apostrophes as U+2019 in some templates and U+0027 in others
+// ("You've received cashback" vs "Here's what"), so every pattern matches
+// both rather than depending on which one a given send used.
+const APOS = "['’ʼ]";
+
+/** ATM withdrawal:
+ *
+ *   "You withdrew 1,034,900 COP at Cra49 19A-40 4688 Medell."
+ *   "And you used 277.33 EUR from your account."
+ *
+ * Same two-line shape as a card payment: the first sentence carries the
+ * machine's own currency, the second what actually left the account. The
+ * "location" is where the cash came out, and is kept as the merchant so the
+ * row is recognisable in a list.
+ */
+const WITHDREW_LINE = /You withdrew\s+([^\n]+?)\s+at\s+(.+?)\.(?=\s|\n|$)/i;
+const AND_USED_LINE =
+  /And you used\s+([^\n]+?)\s+from your(?:\s+[A-Za-z]+){0,2}\s+account\.?/i;
+
+function extractWithdrawal(msg: InboundMessage): NormalizedTransaction | null {
+  const text = messageText(msg);
+  const withdrew = text.match(WITHDREW_LINE);
+  const used = text.match(AND_USED_LINE);
+  if (!withdrew || !used) return null;
+
+  const machineAmount = extractMoney(withdrew[1]);
+  const accountAmount = extractMoney(used[1]);
+  const location = withdrew[2].trim();
+  if (!machineAmount || !accountAmount || !location) return null;
+
+  return {
+    externalRef: null,
+    occurredAt: null,
+    direction: "out",
+    status: "completed",
+    kind: "atm_withdrawal",
+    amount: accountAmount,
+    merchantAmount: machineAmount,
+    merchant: location,
+    categoryInput: { description: location },
+    sourceMetadata: {
+      template: "wise_atm_withdrawal",
+      subject: msg.subject,
+      sender: msg.from,
+    },
+  };
+}
+
+/** Refund:
+ *
+ *   "OVpay refunded you 27.30 EUR."
+ *   "It's back in your account and ready to use."
+ *
+ * One amount, and it is the amount that landed back IN the account — the
+ * second sentence says so. So unlike a cancellation, this needs no lookup.
+ */
+// `[^\n|]` rather than `[^\n.]` for the amount: a decimal point is part of
+// "27.30 EUR", so excluding dots made this template match nothing at all.
+const REFUNDED_LINE = /^[|\s#]*(.+?)\s+refunded you\s+([^\n|]+?)\.(?=\s|\n|\||$)/im;
+
+function extractRefund(msg: InboundMessage): NormalizedTransaction | null {
+  const text = messageText(msg);
+  const m = text.match(REFUNDED_LINE);
+  if (!m) return null;
+  const merchant = m[1].replace(/^[|\s#]+/, "").trim();
+  const amount = extractMoney(m[2]);
+  if (!merchant || !amount || merchant.length > 80) return null;
+
+  return {
+    externalRef: null,
+    occurredAt: null,
+    direction: "in",
+    status: "refund",
+    kind: "refund",
+    amount,
+    merchant,
+    categoryInput: { description: merchant },
+    sourceMetadata: {
+      template: "wise_refund",
+      subject: msg.subject,
+      sender: msg.from,
+    },
+  };
+}
+
+/** Cancelled payment:
+ *
+ *   "Uber cancelled your payment of 1,565 KES."
+ *   "The money is back in your account and ready to use."
+ *
+ * The amount is in the MERCHANT's currency — it mirrors the original "1,565
+ * KES spent at Uber" — and the mail never says what came back to the
+ * account. So this cannot be converted on its own, and converting it at
+ * today's rate would reverse a different number from the one that was taken.
+ *
+ * It is therefore emitted as a REVERSAL: the engine matches it to the
+ * original purchase and mirrors that expense's own euro amount and rate, so
+ * the pair nets to exactly zero and no historical rate is touched. With no
+ * match, it goes to the review queue rather than being guessed at.
+ */
+const CANCELLED_LINE =
+  /^[|\s#]*(.+?)\s+cancelled your payment of\s+([^\n|]+?)\.(?=\s|\n|\||$)/im;
+
+function extractCancellation(msg: InboundMessage): NormalizedTransaction | null {
+  const text = messageText(msg);
+  const m = text.match(CANCELLED_LINE);
+  if (!m) return null;
+  const merchant = m[1].replace(/^[|\s#]+/, "").trim();
+  const amount = extractMoney(m[2]);
+  if (!merchant || !amount || merchant.length > 80) return null;
+
+  return {
+    externalRef: null,
+    occurredAt: null,
+    direction: "in",
+    status: "refund",
+    kind: "refund",
+    // What the merchant's side was for; NOT what returned to the account.
+    amount,
+    merchantAmount: amount,
+    merchant,
+    categoryInput: { description: merchant },
+    // The engine reads this and looks for the purchase being undone.
+    reversalOf: { merchant, amount },
+    sourceMetadata: {
+      template: "wise_payment_cancelled",
+      subject: msg.subject,
+      sender: msg.from,
+    },
+  };
+}
+
+/** Cashback:
+ *
+ *   "You've received cashback for November."
+ *   "Here's what we've paid you:"
+ *   "* 0.82 EUR"
+ *   "Your annualised cashback rates are:"
+ *   "* EUR: 1.2%"
+ *
+ * The amounts sit between the two headings. The percentages BELOW the second
+ * heading look almost identical to an amount, so the section boundary is the
+ * whole safety of this template: reading past it would import "1.2 EUR".
+ *
+ * Wise pays cashback per currency held, so the list can hold several lines.
+ * One line is imported; several is reported as unparsed with its own detail,
+ * because summing amounts in different currencies would be nonsense and
+ * picking one would be arbitrary.
+ */
+const CASHBACK_HEADING = new RegExp(`You${APOS}?ve received cashback`, "i");
+const CASHBACK_PAID_HEADING = new RegExp(`Here${APOS}?s what we${APOS}?ve paid you`, "i");
+const CASHBACK_RATES_HEADING = /annualised cashback rates/i;
+
+export function cashbackAmounts(text: string): Money[] {
+  const start = text.search(CASHBACK_PAID_HEADING);
+  if (start < 0) return [];
+  const rest = text.slice(start);
+  const end = rest.search(CASHBACK_RATES_HEADING);
+  const section = end < 0 ? rest : rest.slice(0, end);
+  const out: Money[] = [];
+  for (const line of section.split("\n")) {
+    // A payment line is an amount; a rate line is "EUR: 1.2%". Rejecting any
+    // line containing a percent sign or a colon keeps the two apart even if
+    // the rates heading ever changes wording.
+    if (/[%:]/.test(line)) continue;
+    const bullet = line.match(/[*•|]\s*([^\n|]+)/);
+    if (!bullet) continue;
+    const money = extractMoney(bullet[1]);
+    if (money && money.value > 0) out.push(money);
+  }
+  return out;
+}
+
+function extractCashback(msg: InboundMessage): NormalizedTransaction | "ambiguous" | null {
+  const text = messageText(msg);
+  if (!CASHBACK_HEADING.test(text)) return null;
+  const amounts = cashbackAmounts(text);
+  if (amounts.length === 0) return null;
+  if (amounts.length > 1) return "ambiguous";
+
+  return {
+    externalRef: null,
+    occurredAt: null,
+    direction: "in",
+    status: "completed",
+    kind: "cashback",
+    amount: amounts[0],
+    merchant: "Wise cashback",
+    categoryInput: { description: "Wise cashback" },
+    sourceMetadata: {
+      template: "wise_cashback",
+      subject: msg.subject,
+      sender: msg.from,
+    },
+  };
+}
+
+/**
+ * Wise's marketing goes out from a different sending domain than its
+ * transaction notifications — `info.wise.com` rather than `wise.com` — which
+ * `isWiseSender` accepts, because it is genuinely Wise. Recognising it here
+ * is what turns "72 messages the parser could not read" into "72 messages,
+ * of which most were newsletters": an error list nobody can act on is worth
+ * no more than no error list at all.
+ */
+export function isMarketingSender(address: string | null): boolean {
+  if (!address) return false;
+  const at = address.lastIndexOf("@");
+  const domain = (at < 0 ? address : address.slice(at + 1)).toLowerCase();
+  return domain.startsWith("info.") || domain.startsWith("news.") ||
+    domain.startsWith("email.") || domain.startsWith("marketing.");
+}
+
+function senderAddress(msg: InboundMessage): string {
+  const from = msg.from ?? "";
+  const m = from.match(/<([^>]+)>/);
+  return (m ? m[1] : from).trim().toLowerCase();
+}
+
 export const wiseEmailParser: TransactionEmailParser = {
   provider: "wise_email",
 
   recognises(msg: InboundMessage): boolean {
-    const from = msg.from ?? "";
-    const m = from.match(/<([^>]+)>/);
-    return isWiseSender((m ? m[1] : from).trim().toLowerCase());
+    return isWiseSender(senderAddress(msg));
   },
 
   parse(msg: InboundMessage): ParseOutcome {
-    const transaction = extractCompletedPayment(msg);
-    if (transaction) return { ok: true, transaction };
+    // Order matters only in that each template is specific enough not to
+    // match another's wording; they are tried most-common first so the hot
+    // path does the least work.
+    const payment = extractCompletedPayment(msg);
+    if (payment) return { ok: true, transaction: payment };
 
-    // Anything else -- declined/reversed/refund templates are explicitly not
-    // implemented yet. Returning `unparsed` (rather than throwing, or worse,
-    // guessing) means the webhook still records the message, still returns
-    // 200, and nothing is lost -- these rows can be replayed once more
-    // templates are implemented against real samples.
+    const withdrawal = extractWithdrawal(msg);
+    if (withdrawal) return { ok: true, transaction: withdrawal };
+
+    const cancelled = extractCancellation(msg);
+    if (cancelled) return { ok: true, transaction: cancelled };
+
+    const refund = extractRefund(msg);
+    if (refund) return { ok: true, transaction: refund };
+
+    const cashback = extractCashback(msg);
+    if (cashback === "ambiguous") {
+      return {
+        ok: false,
+        reason: "unparsed",
+        detail: "cashback_multiple_currencies",
+      };
+    }
+    if (cashback) return { ok: true, transaction: cashback };
+
+    // Not a transaction at all. Marketing is the bulk of it, and saying so
+    // keeps it out of the list of things that need looking at.
+    if (isMarketingSender(senderAddress(msg))) {
+      return { ok: false, reason: "not_a_transaction", detail: "wise_marketing" };
+    }
+
+    // A transactional sender whose wording this parser has not met. Still
+    // recorded, still a 200, nothing lost -- and now distinguishable from
+    // a newsletter in the error list.
     return {
       ok: false,
       reason: "unparsed",

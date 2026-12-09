@@ -110,6 +110,23 @@ A.ACCOUNT_KINDS.forEach(k =>
 A.CARD_KINDS.forEach(k =>
   check('card_kind_' + k, resolves("card_kind_" + k)));
 
+// The review queue builds a key per reason, twice: a short label and a help
+// paragraph. A reason the engine can emit with no translation shows
+// "reason_fuzzy_candidate" to the user, so both families are read out of
+// reconciliation.ts's own CHECK list rather than restated here.
+const reconSrc = read("supabase/functions/_shared/reconciliation.ts");
+const reasonBlock = reconSrc.slice(
+  reconSrc.indexOf("export type ReviewReason"),
+  reconSrc.indexOf(";", reconSrc.indexOf("export type ReviewReason")),
+);
+const reasons = [...reasonBlock.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+check("review reasons were found in reconciliation.ts (" + reasons.length + ")",
+  reasons.length >= 6, reasons.join(","));
+reasons.forEach((r) => {
+  check("reason_" + r, resolves("reason_" + r));
+  check("reason_help_" + r, resolves("reason_help_" + r));
+});
+
 // Error codes, read out of validateAccount/validateCard themselves.
 const splitAt = accountsSrc.indexOf("function validateCard");
 check("validateCard found in accounts.js", splitAt > 0);
