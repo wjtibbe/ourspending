@@ -419,5 +419,69 @@ console.log("\n-- a failed line does not take the statement down --");
     "a retry that doubles a statement is worse than one that never runs");
 }
 
+console.log("\n-- a statement line that might be a subscription --");
+{
+  // The realistic version of this problem, and the reason the check exists.
+  // A subscription is known to the household by the name on the Wise email
+  // ("NETFLIX.COM"); the bank's own statement descriptor is something else
+  // entirely ("NETFLIX INTL BV AMSTERDAM"). Same account, same amount, same
+  // day — and nothing in the engine knows they are the same thing.
+  //
+  // Creating it silently is how one subscription ends up recorded twice
+  // under two names. Linking it silently is a guess about money. So it goes
+  // to the queue a person already looks at.
+  const db = seed();
+  db.rows("recurring_expectations").push({
+    rule_id: "rule-netflix", household_id: HH, account_id: ACC,
+    merchant_norm: "netflix com", label: "NETFLIX.COM", currency: "EUR",
+    cadence: "monthly", amount_mode: "fixed", expected_amount: 13.99,
+    tolerance_pct: 5, status: "active", next_expected_on: "2026-12-09",
+    ends_on: null,
+  });
+
+  const r = await importStatement(db, MT940([
+    ":61:2612091209D13,99NTRFREF-S1//B1", ":86:NETFLIX INTL BV AMSTERDAM",
+  ]));
+  check("the line is HELD, not imported and not linked",
+    r[0] === "held", JSON.stringify(r));
+  check("no expense was created -- that is the double-recording this\n" +
+        "        prevents", db.rows("expenses").length === 0,
+    JSON.stringify(db.rows("expenses")));
+
+  const ev = db.rows("transaction_events")[0];
+  check("the observation is kept, so the decision is auditable",
+    !!ev && ev.source === "statement");
+  check("it is in the review queue", !!ev && ev.needs_review === true);
+  check("with a reason of its own, rather than being lumped in with fuzzy\n" +
+        "        merchant matches", ev.review_reason === "recurring_candidate");
+  check("and it is linked to nothing", ev.expense_id == null);
+
+  // The rule's OWN charge must still import normally. If this were held
+  // too, every subscription payment would be queued every month and the
+  // queue would be abandoned.
+  const db2 = seed();
+  db2.rows("recurring_expectations").push({
+    rule_id: "rule-netflix", household_id: HH, account_id: ACC,
+    merchant_norm: "netflix com", label: "NETFLIX.COM", currency: "EUR",
+    cadence: "monthly", amount_mode: "fixed", expected_amount: 13.99,
+    tolerance_pct: 5, status: "active", next_expected_on: "2026-12-09",
+    ends_on: null,
+  });
+  const r2 = await importStatement(db2, MT940([
+    ":61:2612091209D13,99NTRFREF-S2//B2", ":86:NETFLIX.COM",
+  ]));
+  check("the subscription's own charge imports as usual",
+    r2[0] === "imported", JSON.stringify(r2));
+  check("creating exactly one expense", db2.rows("expenses").length === 1);
+
+  // And a household with no rules is completely unaffected.
+  const db3 = seed();
+  const r3 = await importStatement(db3, MT940([
+    ":61:2612091209D13,99NTRFREF-S3//B3", ":86:NETFLIX INTL BV AMSTERDAM",
+  ]));
+  check("with no recurring rules at all, nothing is held",
+    r3[0] === "imported", JSON.stringify(r3));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

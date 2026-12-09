@@ -28,6 +28,8 @@ const check = (name, ok, detail = "") => {
 };
 const eq = (name, got, want) =>
   check(name, got === want, `got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+const near = (name, got, want, tol = 0.005) =>
+  check(name, Math.abs(got - want) <= tol, `got ${got}, want ${want}`);
 
 let seq = 0;
 const row = (note, spent_on, amount, extra) => Object.assign({
@@ -384,6 +386,196 @@ console.log("\n-- what actually wants a person --");
   const long = R.needsAttention(rules, history, "2027-06-01");
   eq("a long-cancelled subscription is no longer flagged",
     long.filter((f) => f.ruleId === "gone").length, 0);
+}
+
+// =====================================================================
+console.log("\n-- custom intervals: every N --");
+// =====================================================================
+{
+  // The cadence is the unit and interval_count multiplies it, so "every six
+  // weeks" needs no new vocabulary and no second piece of date arithmetic.
+  eq("every 6 weeks", R.advance("2026-01-01", "weekly", null, 6), "2026-02-12");
+  eq("every 2 months", R.advance("2026-01-15", "monthly", 15, 2), "2026-03-15");
+  eq("every 2 years", R.advance("2026-03-01", "yearly", 1, 2), "2028-03-01");
+  eq("and the anchor day still comes back after a short month",
+    R.advance("2026-01-31", "monthly", 31, 1), "2026-02-28");
+
+  const rule = {
+    id: "r", label: "VEG BOX", merchant_norm: "veg box", currency: "EUR",
+    account_id: "acc1", cadence: "weekly", interval_count: 3,
+    expected_amount: 22.5, tolerance_pct: 5, status: "active",
+  };
+  const history = [row("VEG BOX", "2026-12-01", 22.5)];
+  eq("a three-weekly rule expects three weeks on, not one",
+    R.ruleStatus(rule, history, "2026-12-05").nextExpectedOn, "2026-12-22");
+  eq("and is not late a week later",
+    R.ruleStatus(rule, history, "2026-12-09").state, "due");
+
+  eq("a missing interval_count means every one",
+    R.intervalOf({ cadence: "monthly" }), 1);
+  eq("as does a nonsense one", R.intervalOf({ interval_count: 0 }), 1);
+}
+
+// =====================================================================
+console.log("\n-- fixed and variable amounts --");
+// =====================================================================
+{
+  const base = {
+    id: "r", label: "ENERGY", merchant_norm: "energy", currency: "EUR",
+    account_id: "acc1", cadence: "monthly", anchor_day: 12,
+    expected_amount: 120, tolerance_pct: 5, status: "active",
+  };
+  const history = [
+    row("ENERGY", "2026-10-12", 118),
+    row("ENERGY", "2026-11-12", 134),
+    row("ENERGY", "2026-12-12", 97),
+  ];
+
+  const fixed = R.ruleStatus(Object.assign({}, base, { amount_mode: "fixed" }),
+    history, "2026-12-15");
+  eq("on a FIXED rule a different amount is a price change",
+    fixed.priceChanged, true);
+
+  const variable = R.ruleStatus(Object.assign({}, base, { amount_mode: "variable" }),
+    history, "2026-12-15");
+  eq("on a VARIABLE rule it is simply the amount -- an energy bill that\n" +
+     "        moves every month is not a price rise every month",
+    variable.priceChanged, false);
+  eq("and the mode is reported so the screen can say which it is",
+    variable.amountMode, "variable");
+
+  // The timing is still watched. A variable bill that never arrives is every
+  // bit as wrong as a fixed one that never arrives.
+  const late = R.ruleStatus(Object.assign({}, base, { amount_mode: "variable" }),
+    history, "2027-01-25");
+  eq("a variable bill that did not arrive is still missed", late.state, "missed");
+
+  eq("and only the fixed one reaches the attention list",
+    R.needsAttention([
+      Object.assign({}, base, { id: "f", amount_mode: "fixed" }),
+      Object.assign({}, base, { id: "v", amount_mode: "variable" }),
+    ], history, "2026-12-15").map((s) => s.ruleId).join(","), "f");
+}
+
+// =====================================================================
+console.log("\n-- a rule created before its first charge --");
+// =====================================================================
+{
+  // The whole reason starts_on exists: no amount of history can anchor a
+  // subscription that has not been charged yet.
+  const rule = {
+    id: "new", label: "NEW GYM", merchant_norm: "new gym", currency: "EUR",
+    account_id: "acc1", cadence: "monthly", anchor_day: 5,
+    expected_amount: 35, tolerance_pct: 5, status: "active",
+    starts_on: "2027-01-05",
+  };
+  let st = R.ruleStatus(rule, [], "2026-12-28");
+  eq("it expects its start date", st.nextExpectedOn, "2027-01-05");
+  eq("and is 'due' rather than 'no history'", st.state, "due");
+
+  st = R.ruleStatus(rule, [], "2026-11-01");
+  eq("far out it is merely scheduled", st.state, "scheduled");
+
+  st = R.ruleStatus(rule, [], "2027-01-20");
+  eq("if the first charge never comes it is missed", st.state, "missed");
+  eq("with the days counted", st.daysLate, 15);
+
+  eq("a rule with neither history nor a start date still says so",
+    R.ruleStatus(Object.assign({}, rule, { starts_on: null }), [], "2026-12-28").state,
+    "no_history");
+}
+
+// =====================================================================
+console.log("\n-- ending, pausing and archiving --");
+// =====================================================================
+{
+  const rule = {
+    id: "r", label: "CONTRACT", merchant_norm: "contract", currency: "EUR",
+    account_id: "acc1", cadence: "monthly", anchor_day: 1,
+    expected_amount: 50, tolerance_pct: 5, status: "active",
+  };
+  const history = [
+    row("CONTRACT", "2026-11-01", 50),
+    row("CONTRACT", "2026-12-01", 50),
+  ];
+
+  // A twelve-month contract stops expecting when it is over rather than
+  // being reported missing every month for ever.
+  const ending = Object.assign({}, rule, { ends_on: "2026-12-31" });
+  eq("past its end date a rule is ended, not missed",
+    R.ruleStatus(ending, history, "2027-02-10").state, "ended");
+  eq("and forecasts nothing", R.outlook([ending], history, "2027-02-10", 60).length, 0);
+  // The December charge has already happened and January is past the end,
+  // so there is nothing left to expect -- which is the point of ends_on.
+  eq("once the last charge inside the term has arrived, nothing more is\n" +
+     "        expected", R.ruleStatus(ending, history, "2026-12-20").nextExpectedOn, null);
+  // But a charge still inside the term is expected normally.
+  eq("a charge still inside the term is expected as usual",
+    R.ruleStatus(ending, [history[0]], "2026-11-20").nextExpectedOn, "2026-12-01");
+
+  // Paused is a deliberate silence, not a fault.
+  const paused = Object.assign({}, rule, { status: "paused" });
+  eq("a paused rule reads as paused", R.ruleStatus(paused, history, "2027-03-01").state, "paused");
+  eq("forecasts nothing", R.outlook([paused], history, "2027-03-01", 60).length, 0);
+  eq("and never reaches the attention list, however long it is paused",
+    R.needsAttention([paused], history, "2027-06-01").length, 0);
+
+  ["dismissed", "ended", "archived"].forEach((status) => {
+    const r = Object.assign({}, rule, { status });
+    eq(`a ${status} rule forecasts nothing`,
+      R.outlook([r], history, "2027-01-05", 60).length, 0);
+    eq(`and raises nothing`, R.needsAttention([r], history, "2027-06-01").length, 0);
+  });
+
+  eq("only an active rule is running", R.isRunning(rule), true);
+  eq("a paused one is not", R.isRunning(paused), false);
+}
+
+// =====================================================================
+console.log("\n-- expected monthly spending --");
+// =====================================================================
+{
+  // Normalised through the YEAR, not by calling a month four weeks. Four
+  // weeks a month undercounts by most of a payment a year, which on a €40
+  // weekly box is €160 nobody budgeted for.
+  eq("a weekly charge is 52/12 a month, not 4",
+    Math.round(R.monthlyAmount({ cadence: "weekly", expected_amount: 12 }) * 100) / 100,
+    52);
+  eq("a monthly charge is itself",
+    R.monthlyAmount({ cadence: "monthly", expected_amount: 13.99 }), 13.99);
+  eq("a quarterly charge is a third of itself",
+    R.monthlyAmount({ cadence: "quarterly", expected_amount: 30 }), 10);
+  eq("a yearly charge is a twelfth",
+    R.monthlyAmount({ cadence: "yearly", expected_amount: 120 }), 10);
+  eq("and every-two-months is half of monthly",
+    R.monthlyAmount({ cadence: "monthly", expected_amount: 20, interval_count: 2 }), 10);
+
+  const rules = [
+    { id: "a", cadence: "monthly", expected_amount: 13.99, currency: "EUR", status: "active" },
+    { id: "b", cadence: "yearly", expected_amount: 120, currency: "EUR", status: "active" },
+    { id: "c", cadence: "monthly", expected_amount: 9.99, currency: "USD", status: "active",
+      amount_mode: "variable" },
+    { id: "d", cadence: "monthly", expected_amount: 99, currency: "EUR", status: "paused" },
+    { id: "e", cadence: "monthly", expected_amount: 99, currency: "EUR", status: "archived" },
+  ];
+  const m = R.monthlyOutlook(rules, "2026-12-09");
+
+  // Grouped, not converted. Converting a future amount at today's rate would
+  // state a figure the household has never been charged and will not be.
+  eq("currencies are kept apart rather than converted",
+    m.byCurrency.map((b) => b.currency).join(","), "EUR,USD");
+  near("the euro total adds the yearly one as a twelfth",
+    m.byCurrency[0].total, 13.99 + 10);
+  near("the dollar total is its own", m.byCurrency[1].total, 9.99);
+  eq("paused and archived rules cost nothing", m.ruleCount, 3);
+  eq("and the variable ones are counted separately, because an average of\n" +
+     "        the past is not a price", m.variableCount, 1);
+
+  const ended = R.monthlyOutlook([
+    { id: "x", cadence: "monthly", expected_amount: 50, currency: "EUR",
+      status: "active", ends_on: "2026-11-30" },
+  ], "2026-12-09");
+  eq("a rule past its end date costs nothing either", ended.ruleCount, 0);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -1283,6 +1283,7 @@ function Dashboard({
     cards: cards,
     expenses: expenses,
     members: members,
+    categories: categories,
     people: people,
     rates: rates,
     rateMap: rateMap,
@@ -3996,6 +3997,242 @@ const firstFieldError = (prefix, errors, order) => {
 const ACCOUNT_FIELD_ORDER = ["label", "institution", "kind", "currency", "settles_to_account_id"];
 const CARD_FIELD_ORDER = ["label", "kind", "last4", "wallet_card_name"];
 
+// ---------- Recurring expense editor (Phase 6) ----------
+//
+// The form that lets a person OWN a subscription rather than only accept
+// what the app noticed: create one before its first charge, change its
+// price, say how it is split, pause it over the summer, archive it when it
+// ends.
+//
+// It never writes an expense. Saving this form produces a RULE, and a rule
+// only ever produces a forecast -- which is why the screen can say, in so
+// many words, that nothing here will appear in a total.
+
+const RECUR_CADENCE_OPTIONS = ["weekly", "fortnightly", "monthly", "quarterly", "yearly"];
+
+function RecurringEditor({
+  rule,
+  hhId,
+  user,
+  accounts,
+  cards,
+  categories,
+  people,
+  onClose,
+  onSaved,
+  showToast
+}) {
+  const editing = !!(rule && rule.id);
+  const blank = {
+    label: "",
+    cadence: "monthly",
+    interval_count: 1,
+    anchor_day: new Date().getDate(),
+    expected_amount: "",
+    currency: (accounts[0] && accounts[0].currency) || "EUR",
+    amount_mode: "fixed",
+    tolerance_pct: 5,
+    account_id: (accounts.find(a => a.active !== false) || {}).id || "",
+    card_id: "",
+    category: "other",
+    expense_kind: "shared",
+    payer: 0,
+    starts_on: "",
+    ends_on: ""
+  };
+  const [f, setF] = useState(() => {
+    if (!editing) return blank;
+    return {
+      label: rule.label || "",
+      cadence: rule.cadence || "monthly",
+      interval_count: rule.interval_count || 1,
+      anchor_day: rule.anchor_day || 1,
+      expected_amount: String(rule.expected_amount == null ? "" : rule.expected_amount),
+      currency: rule.currency || "EUR",
+      amount_mode: rule.amount_mode || "fixed",
+      tolerance_pct: rule.tolerance_pct == null ? 5 : rule.tolerance_pct,
+      account_id: rule.account_id || "",
+      card_id: rule.card_id || "",
+      category: rule.category || "other",
+      expense_kind: rule.expense_kind || "shared",
+      payer: rule.payer == null ? 0 : rule.payer,
+      starts_on: rule.starts_on || "",
+      ends_on: rule.ends_on || ""
+    };
+  });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const set = (k, v) => setF(prev => ({ ...prev, [k]: v }));
+
+  const active = accounts.filter(a => a.active !== false);
+  const accountCards = cards.filter(c => c.account_id === f.account_id && c.active !== false);
+  const monthBased = f.cadence !== "weekly" && f.cadence !== "fortnightly";
+  const amount = parseFloat(String(f.expected_amount).replace(",", "."));
+  const merchantKey = window.Recurrence.normalizeMerchant(f.label);
+
+  const save = async () => {
+    setErr(null);
+    if (!f.label.trim()) { setErr(t("rc_err_label")); return; }
+    // The merchant key is how a charge is recognised later. A label that
+    // normalises to nothing -- "€€€", "---" -- would match every charge with
+    // no description, so it is refused here rather than matching wildly.
+    if (!merchantKey) { setErr(t("rc_err_label_key")); return; }
+    if (!(amount > 0)) { setErr(t("rc_err_amount")); return; }
+    if (!f.account_id) { setErr(t("rc_err_account")); return; }
+    if (f.ends_on && f.starts_on && f.ends_on < f.starts_on) { setErr(t("rc_err_dates")); return; }
+
+    const payload = {
+      household_id: hhId,
+      account_id: f.account_id,
+      card_id: f.card_id || null,
+      merchant_norm: merchantKey,
+      label: f.label.trim(),
+      currency: f.currency,
+      cadence: f.cadence,
+      interval_count: Number(f.interval_count) || 1,
+      anchor_day: monthBased ? Number(f.anchor_day) || 1 : null,
+      expected_amount: amount,
+      amount_mode: f.amount_mode,
+      tolerance_pct: Number(f.tolerance_pct),
+      category: f.category || null,
+      expense_kind: f.expense_kind,
+      payer: f.expense_kind === "shared" ? Number(f.payer) : null,
+      starts_on: f.starts_on || null,
+      ends_on: f.ends_on || null
+    };
+    setBusy(true);
+    const { error } = editing
+      ? await db.from("recurring_rules").update(payload).eq("id", rule.id)
+      : await db.from("recurring_rules").insert({
+        ...payload, status: "active", source: "manual", confirmed_by: user.id
+      });
+    setBusy(false);
+    if (error) { setErr(t("save_failed") + error.message); return; }
+    showToast(t(editing ? "rc_saved" : "rc_confirmed"));
+    onSaved();
+  };
+
+  const field = (label, node) => h("div", null,
+    h("div", { style: S.fieldLabel }, label), node);
+
+  return h("div", { style: S.modalWrap, onClick: onClose },
+    h("div", { style: S.modalCard, onClick: e => e.stopPropagation() },
+      h("h3", { style: { ...S.pageTitle, marginTop: 0 } },
+        t(editing ? "rc_edit_title" : "rc_new_title")),
+      // Said at the top, every time. The one thing a person must not
+      // misunderstand about this form.
+      h("div", { style: S.privacyNote }, t("rc_editor_note")),
+      err && h("div", { style: S.errBox }, err),
+
+      field(t("rc_f_label"), h("input", {
+        style: S.input, value: f.label, maxLength: 80,
+        placeholder: t("rc_f_label_ph"),
+        onChange: e => set("label", e.target.value)
+      })),
+      f.label && h("div", { style: S.privacyNote },
+        t("rc_f_key", { key: merchantKey || "—" })),
+
+      field(t("rc_f_cadence"), h("div", { style: S.chipRow },
+        RECUR_CADENCE_OPTIONS.map(c => h("button", {
+          key: c,
+          style: { ...S.chip, ...(f.cadence === c ? S.chipOn : {}) },
+          onClick: () => set("cadence", c)
+        }, t("rc_cadence_" + c))))),
+
+      field(t("rc_f_every"), h("div", { style: { ...S.namesRow, gap: 8 } },
+        h("input", {
+          type: "number", min: 1, max: 52,
+          style: { ...S.input, width: 90, marginTop: 0 },
+          value: f.interval_count,
+          onChange: e => set("interval_count", e.target.value)
+        }),
+        h("span", { style: { fontSize: 13, color: "var(--muted)" } },
+          t("rc_f_every_unit_" + f.cadence)))),
+
+      monthBased && field(t("rc_f_day"), h("input", {
+        type: "number", min: 1, max: 31,
+        style: { ...S.input, width: 90 },
+        value: f.anchor_day,
+        onChange: e => set("anchor_day", e.target.value)
+      })),
+      monthBased && Number(f.anchor_day) > 28 && h("div", { style: S.privacyNote },
+        t("rc_f_day_note")),
+
+      field(t("rc_f_amount"), h("div", { style: { ...S.namesRow, gap: 8 } },
+        h("input", {
+          style: { ...S.input, flex: 1, marginTop: 0 },
+          inputMode: "decimal", value: f.expected_amount,
+          placeholder: "0.00",
+          onChange: e => set("expected_amount", e.target.value)
+        }),
+        h("select", {
+          style: { ...S.input, width: 100, marginTop: 0 },
+          value: f.currency,
+          onChange: e => set("currency", e.target.value)
+        }, CURRENCIES.map(c => h("option", { key: c, value: c }, c))))),
+
+      field(t("rc_f_mode"), h(React.Fragment, null,
+        h("div", { style: S.chipRow },
+          ["fixed", "variable"].map(m => h("button", {
+            key: m,
+            style: { ...S.chip, ...(f.amount_mode === m ? S.chipOn : {}) },
+            onClick: () => set("amount_mode", m)
+          }, t("rc_mode_" + m)))),
+        h("div", { style: S.privacyNote }, t("rc_mode_help_" + f.amount_mode)))),
+
+      field(t("rc_f_account"), h("select", {
+        style: S.input, value: f.account_id,
+        onChange: e => { set("account_id", e.target.value); set("card_id", ""); }
+      }, h("option", { value: "" }, t("rc_f_pick")),
+        active.map(a => h("option", { key: a.id, value: a.id },
+          a.label + " · " + a.currency)))),
+
+      accountCards.length > 0 && field(t("rc_f_card"), h("select", {
+        style: S.input, value: f.card_id,
+        onChange: e => set("card_id", e.target.value)
+      }, h("option", { value: "" }, t("rc_f_any_card")),
+        accountCards.map(c => h("option", { key: c.id, value: c.id }, c.label)))),
+
+      field(t("rc_f_category"), h("select", {
+        style: S.input, value: f.category,
+        onChange: e => set("category", e.target.value)
+      }, (categories && categories.active ? categories.active : []).map(c =>
+        h("option", { key: c.id, value: c.id }, catLabel(c.id))))),
+
+      field(t("rc_f_split"), h(React.Fragment, null,
+        h("div", { style: S.chipRow },
+          [["shared", t("owner_shared")], ["p0", people[0]], ["p1", people[1]]].map(([k, lab]) =>
+            h("button", {
+              key: k,
+              style: { ...S.chip, ...(f.expense_kind === k ? S.chipOn : {}) },
+              onClick: () => set("expense_kind", k)
+            }, lab))),
+        f.expense_kind === "shared" && h("div", { style: S.chipRow },
+          [0, 1].map(p => h("button", {
+            key: p,
+            style: { ...S.chip, ...(Number(f.payer) === p ? S.chipOn : {}) },
+            onClick: () => set("payer", p)
+          }, t("rc_f_paid_by", { name: people[p] })))))),
+
+      field(t("rc_f_starts"), h("input", {
+        type: "date", style: S.input, value: f.starts_on,
+        onChange: e => set("starts_on", e.target.value)
+      })),
+      !editing && h("div", { style: S.privacyNote }, t("rc_f_starts_help")),
+
+      field(t("rc_f_ends"), h("input", {
+        type: "date", style: S.input, value: f.ends_on,
+        onChange: e => set("ends_on", e.target.value)
+      })),
+
+      h("button", {
+        style: { ...S.primaryBtn, opacity: busy ? 0.6 : 1 },
+        disabled: busy,
+        onClick: save
+      }, t(editing ? "save" : "rc_create")),
+      h("button", { style: S.ghostBtn, disabled: busy, onClick: onClose }, t("cancel"))));
+}
+
 // ---------- Control centre (Phase 7) ----------
 //
 // One screen for operating the whole system, so that checking on it never
@@ -4087,6 +4324,7 @@ function ControlCentre({
   expenses,
   members,
   people,
+  categories,
   rates,
   rateMap,
   disp,
@@ -4106,6 +4344,7 @@ function ControlCentre({
   const [range, setRange] = useState("month");
   const [rules, setRules] = useState([]);
   const [busyRule, setBusyRule] = useState(null);
+  const [editingRule, setEditingRule] = useState(null);
   // Which reads failed. Shown rather than swallowed: a panel that is empty
   // because a query errored looks exactly like a panel that is empty because
   // nothing is wrong, and those are opposite conclusions.
@@ -4530,8 +4769,10 @@ function ControlCentre({
   const recurringPane = () => {
     const today = new Date().toISOString().slice(0, 10);
     const active = rules.filter(r => r.status === "active");
+    const paused = rules.filter(r => r.status === "paused");
     const upcoming = RC.outlook(active, expenses || [], today, 45);
     const attention = RC.needsAttention(active, expenses || [], today);
+    const monthly = RC.monthlyOutlook(active, today);
     // Suggestions are about the PAST: "this happened three times, a month
     // apart, for the same amount". Only a confirmed rule expects anything.
     const suggestions = RC.detectRules(expenses || [], {
@@ -4588,17 +4829,87 @@ function ControlCentre({
 
     const setStatus = async (rule, status) => {
       setBusyRule(rule.id);
-      const { error } = await db.from("recurring_rules").update({ status }).eq("id", rule.id);
+      // `paused_at` and the status have to agree -- the database refuses a
+      // paused rule with no timestamp, because one would be impossible to
+      // explain on screen.
+      const patch = { status, paused_at: status === "paused" ? new Date().toISOString() : null };
+      const { error } = await db.from("recurring_rules").update(patch).eq("id", rule.id);
       setBusyRule(null);
       if (error) showToast(t("save_failed") + error.message);
       else load();
     };
+
+    const ruleActions = (r, isPaused) => h("div", { style: { ...S.namesRow, marginTop: 8, gap: 8 } },
+      h("button", {
+        style: S.miniBtn,
+        disabled: busyRule === r.id,
+        onClick: () => setEditingRule(r)
+      }, t("edit")),
+      h("button", {
+        style: S.miniBtn,
+        disabled: busyRule === r.id,
+        onClick: () => setStatus(r, isPaused ? "active" : "paused")
+      }, t(isPaused ? "rc_resume" : "rc_pause")),
+      !isPaused && h("button", {
+        style: S.miniBtn,
+        disabled: busyRule === r.id,
+        onClick: () => setStatus(r, "ended")
+      }, t("rc_mark_ended")),
+      h("button", {
+        style: S.miniBtn,
+        disabled: busyRule === r.id,
+        onClick: () => setStatus(r, "archived")
+      }, t("rc_archive")));
 
     const amountOf = (value, cur) =>
       window.Accounts.formatMoney(Number(value), cur, CURRENCY_REGISTRY, numLocale());
 
     return h("div", null,
       h("div", { style: S.privacyNote }, t("rc_hint")),
+
+      editingRule && h(RecurringEditor, {
+        rule: editingRule === "new" ? null : editingRule,
+        hhId,
+        user,
+        accounts: accounts || [],
+        cards: cards || [],
+        categories,
+        people,
+        showToast,
+        onClose: () => setEditingRule(null),
+        onSaved: () => { setEditingRule(null); load(); }
+      }),
+
+      // ---- expected monthly spending ----
+      //
+      // Still a forecast. It is shown in a muted card with the word
+      // "expected" on it, never in the hero style the real Net spending
+      // figure uses, because two big numbers in the same place is how a
+      // forecast gets read as a fact.
+      h("div", { style: { ...S.provCard, padding: 14, marginTop: 14 } },
+        h("div", { style: S.heroLabel }, t("rc_monthly")),
+        !monthly.byCurrency.length
+          ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("rc_monthly_none"))
+          : h(React.Fragment, null,
+            monthly.byCurrency.map(b => h("div", {
+              key: b.currency,
+              style: { ...S.namesRow, marginTop: 6 }
+            },
+              h("span", { style: { flex: 1, fontSize: 13, color: "var(--muted)" } },
+                t("rc_monthly_in", { cur: b.currency, count: b.count })),
+              h("span", { style: { fontWeight: 700 } },
+                "≈ " + window.Accounts.formatMoney(b.total, b.currency, CURRENCY_REGISTRY, numLocale())))),
+            // Grouped rather than converted: converting a future amount at
+            // today's rate would state a figure nobody has ever been charged.
+            monthly.byCurrency.length > 1 && h("div", { style: S.privacyNote },
+              t("rc_monthly_currencies")),
+            monthly.variableCount > 0 && h("div", { style: S.privacyNote },
+              t("rc_monthly_variable", { count: monthly.variableCount })))),
+
+      h("button", {
+        style: S.ghostBtn,
+        onClick: () => setEditingRule("new")
+      }, t("rc_add")),
 
       // ---- what wants a person ----
       attention.length > 0 && h(React.Fragment, null,
@@ -4676,18 +4987,29 @@ function ControlCentre({
               st.lastSeenOn || t("cc_never")),
             factRow(r.id + "-next", t("rc_next_expected"),
               st.nextExpectedOn || "—"),
-            h("div", { style: { ...S.namesRow, marginTop: 8, gap: 8 } },
-              h("button", {
-                style: S.miniBtn,
-                disabled: busyRule === r.id,
-                onClick: () => setStatus(r, "ended")
-              }, t("rc_mark_ended")),
-              h("button", {
-                style: S.miniBtn,
-                disabled: busyRule === r.id,
-                onClick: () => setStatus(r, "dismissed")
-              }, t("rc_stop_tracking"))));
+            r.amount_mode === "variable" && h("div", { style: S.privacyNote },
+              t("rc_mode_help_variable")),
+            ruleActions(r, false));
         }),
+
+      // ---- paused ----
+      //
+      // Listed, not hidden. A paused subscription that nobody remembers
+      // pausing is how a charge comes back as a surprise.
+      paused.length > 0 && h(React.Fragment, null,
+        h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("rc_paused")),
+        h("div", { style: S.privacyNote }, t("rc_paused_hint")),
+        paused.map(r => h("div", { key: r.id, style: { ...S.provCard, padding: 12, opacity: 0.75 } },
+          h("div", { style: S.provHead },
+            h("span", { style: { fontSize: 18 } }, "⏸️"),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: S.provName }, r.label),
+              h("div", { style: S.provMeta },
+                [t("rc_cadence_" + r.cadence),
+                  window.Accounts.formatMoney(Number(r.expected_amount), r.currency, CURRENCY_REGISTRY, numLocale()),
+                  r.paused_at ? t("rc_paused_since", { when: String(r.paused_at).slice(0, 10) }) : null
+                ].filter(Boolean).join(" · ")))),
+          ruleActions(r, true)))),
 
       // ---- suggestions ----
       h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("rc_suggested")),

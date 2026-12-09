@@ -144,28 +144,68 @@
     return null;
   }
 
-  /** The date one cadence period on from `iso`. */
-  function advance(iso, cadence, anchorDay) {
+  /**
+   * The date `n` cadence periods on from `iso`.
+   *
+   * `n` is the rule's `interval_count`: the cadence is the unit and this
+   * multiplies it, so "every six weeks" and "every two years" need no new
+   * vocabulary and no second piece of date arithmetic. It mirrors
+   * `public.next_recurrence()`, and a test holds the two together.
+   */
+  function advance(iso, cadence, anchorDay, n) {
     const c = CADENCES[cadence];
     if (!c) return null;
-    return c.months ? addMonths(iso, c.months, anchorDay) : addDays(iso, c.days);
+    const count = Math.max(1, Math.floor(Number(n) || 1));
+    return c.months ? addMonths(iso, c.months * count, anchorDay) : addDays(iso, c.days * count);
+  }
+
+  /** The `interval_count` of a rule, whatever shape it arrives in. */
+  function intervalOf(rule) {
+    const n = Number(rule && (rule.interval_count != null ? rule.interval_count : rule.intervalCount));
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
   }
 
   /**
-   * The first expected date strictly after `after`, starting from `from`.
+   * The first expected date strictly after `after`.
+   *
+   * Starts from the last real charge, or -- for a rule a person created
+   * before its first charge ever arrived -- from `starts_on`. That is the
+   * whole reason `starts_on` exists: no amount of history can anchor a
+   * subscription that has not been charged yet.
+   *
    * Bounded so a rule whose last payment was years ago cannot spin.
    */
   function nextExpectedOn(rule, after) {
     if (!rule || !rule.cadence || !CADENCES[rule.cadence]) return null;
     const anchor = rule.anchor_day || rule.anchorDay || null;
-    let at = rule.last_seen_on || rule.lastSeenOn;
-    if (!at) return null;
+    const n = intervalOf(rule);
+    const startsOn = rule.starts_on || rule.startsOn || null;
+    let at = rule.last_seen_on || rule.lastSeenOn || null;
+
+    if (!at) {
+      if (!startsOn) return null;
+      // The start date is itself the first expectation, not a date to count
+      // from: a subscription starting on the 1st is expected on the 1st.
+      if (!after || startsOn > after) return endsBefore(rule, startsOn) ? null : startsOn;
+      at = startsOn;
+    }
     for (let i = 0; i < 400; i++) {
-      at = advance(at, rule.cadence, anchor);
+      at = advance(at, rule.cadence, anchor, n);
       if (!at) return null;
-      if (!after || at > after) return at;
+      if (!after || at > after) return endsBefore(rule, at) ? null : at;
     }
     return at;
+  }
+
+  /**
+   * Whether a date falls after the rule's own end.
+   *
+   * A twelve-month contract stops expecting when it is over, rather than
+   * being reported missing every month for ever.
+   */
+  function endsBefore(rule, iso) {
+    const endsOn = rule && (rule.ends_on || rule.endsOn);
+    return !!(endsOn && iso && iso > endsOn);
   }
 
   // ---------------------------------------------------------------------
@@ -199,16 +239,34 @@
    * more often than they are one that moved, and merging them would make the
    * expected amount twice what either actually is.
    */
+  /**
+   * The merchant key.
+   *
+   * This is DELIBERATELY character-for-character the same as
+   * `normalizeMerchant()` in `_shared/reconciliation.ts`, which is what the
+   * engine already writes into `transaction_events.merchant_norm`. A second,
+   * nearly-identical normaliser would mean the app held two different ideas
+   * of "the same merchant" -- so a subscription could match an event the
+   * engine thought was a different shop, or miss one it thought was the same.
+   *
+   * There are three copies (here, the engine's TypeScript, and
+   * `public.normalize_merchant` in SQL) because three runtimes need it, and
+   * `tests/recurrence-schema.test.js` runs all three over one corpus and
+   * fails if any of them disagrees.
+   */
   function normalizeMerchant(s) {
-    return String(s || "")
+    if (s == null) return "";
+    return String(s)
+      // Strip diacritics: "Éxito" and "Exito" are one shop.
+      .normalize("NFD")
+      .replace(/[̀-ͯ]/g, "")
       .toLowerCase()
-      .replace(/[‘’“”]/g, "")
-      .replace(/[^a-z0-9]+/g, " ")
-      // Trailing digits are usually a store or terminal number, not part of
-      // the name: "NETFLIX 4471" and "NETFLIX 9982" are one merchant.
-      .replace(/\b\d{3,}\b/g, " ")
-      .trim()
-      .replace(/\s+/g, " ");
+      .replace(/[^a-z0-9 ]+/g, " ")
+      // A run of digits is a store or terminal number, not part of the name:
+      // "NETFLIX 4471" and "NETFLIX 9982" are one merchant.
+      .replace(/\b\d{2,}\b/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   function groupKey(e) {
@@ -450,9 +508,10 @@
       state: "unknown",
     };
 
-    if (!lastSeenOn) {
-      // A confirmed rule with nothing behind it. Says so rather than
-      // pretending to know when the next charge is.
+    const startsOn = rule.starts_on || rule.startsOn || null;
+    if (!lastSeenOn && !startsOn) {
+      // A confirmed rule with nothing behind it and no start date. Says so
+      // rather than pretending to know when the next charge is.
       base.state = "no_history";
       return base;
     }
@@ -462,21 +521,58 @@
 
     // A price change is a fact about the charge that DID arrive, so it is
     // reported alongside whatever the timing says rather than instead of it.
-    if (base.lastAmount != null && Number.isFinite(expected)
+    //
+    // Only for a FIXED amount. On a variable rule -- an energy bill, a usage
+    // charge -- a different figure every month is the amount, not a price
+    // rise, and calling it one would turn the attention list into noise.
+    // The timing is still watched: a variable bill that never arrives is
+    // every bit as wrong as a fixed one that never arrives.
+    const variable = (rule.amount_mode || rule.amountMode) === "variable";
+    base.amountMode = variable ? "variable" : "fixed";
+    if (!variable && base.lastAmount != null && Number.isFinite(expected)
         && !withinTolerance(base.lastAmount, expected, pct)) {
       base.priceChanged = true;
       base.previousAmount = expected;
     }
 
+    // A paused rule is a deliberate choice, not a fault. It keeps its dates
+    // so the screen can say when it resumes, and raises nothing meanwhile.
+    if (rule.status === "paused") {
+      base.state = "paused";
+      return base;
+    }
+
     if (!now) return base;
+
+    // Past its own end date: finished on purpose, and silent.
+    const endsOn = rule.ends_on || rule.endsOn || null;
+    if (endsOn && now > endsOn) {
+      base.state = "ended";
+      return base;
+    }
+
+    if (!lastSeenOn) {
+      // Created before its first charge. There is a date to expect but no
+      // history to judge it against, so the timing states below apply and
+      // nothing pretends a charge has already arrived.
+      const until = next ? dayDiff(next, now) : null;
+      base.state = until == null ? "unknown"
+        : until < 0 ? (-until <= DUE_HORIZON_DAYS ? "due" : "scheduled")
+        : until <= cad.graceDays ? "late" : "missed";
+      base.daysLate = until != null && until > 0 ? until : null;
+      return base;
+    }
 
     const sinceLast = dayDiff(lastSeenOn, now);
     const overdueBy = next ? dayDiff(next, now) : null;
 
-    // Two full periods of silence: treat as finished, not as broken.
+    // Three whole periods of silence: treat as finished, not as broken.
     const endedAfter = (() => {
       let at = lastSeenOn;
-      for (let i = 0; i < PERIODS_BEFORE_ENDED; i++) at = advance(at, rule.cadence, rule.anchor_day);
+      const n = intervalOf(rule);
+      for (let i = 0; i < PERIODS_BEFORE_ENDED; i++) {
+        at = advance(at, rule.cadence, rule.anchor_day, n);
+      }
       return at;
     })();
     if (endedAfter && now > addDays(endedAfter, cad.graceDays)) {
@@ -519,9 +615,12 @@
     const until = today ? addDays(today, horizon) : null;
     const out = [];
     (rules || []).forEach((rule) => {
-      if (!rule || rule.status === "dismissed" || rule.status === "ended") return;
+      // Only a rule that is actually running forecasts anything. A paused
+      // one is a deliberate silence; a dismissed, ended or archived one is
+      // over. None of them should put a date on a screen.
+      if (!rule || !isRunning(rule)) return;
       const st = ruleStatus(rule, expenses, today);
-      if (st.state === "ended" || st.state === "no_history") return;
+      if (st.state === "ended" || st.state === "no_history" || st.state === "paused") return;
       if (!st.nextExpectedOn) return;
       if (until && st.nextExpectedOn > until && st.state !== "missed" && st.state !== "late") return;
       out.push({
@@ -546,12 +645,90 @@
   /** What the control centre shows as a count: only what wants a person. */
   function needsAttention(rules, expenses, today) {
     return (rules || [])
-      .filter((r) => r && r.status !== "dismissed" && r.status !== "ended")
+      .filter(isRunning)
       .map((r) => ruleStatus(r, expenses, today))
       .filter((s) => s.state === "missed" || s.priceChanged);
   }
 
+  // ---------------------------------------------------------------------
+  // Expected monthly spending
+  // ---------------------------------------------------------------------
+  //
+  // Still a forecast, and still not an expense: the figure below is NOT the
+  // sum of anything in the ledger and must never be shown as though it were.
+  // It answers "what do the subscriptions cost per month", which is the one
+  // number a person actually wants from this screen.
+  //
+  // Every cadence is normalised to a month using the YEAR, not the month: a
+  // weekly charge is 52/12 a month, not 4. Four weeks a month undercounts by
+  // most of a payment a year, which on a €40 weekly box is €160 nobody
+  // budgeted for.
+  const PER_YEAR = {
+    weekly: 52,
+    fortnightly: 26,
+    monthly: 12,
+    quarterly: 4,
+    yearly: 1,
+  };
+
+  /** A rule's expected cost per month, in its own currency. */
+  function monthlyAmount(rule) {
+    const per = PER_YEAR[rule && rule.cadence];
+    const amount = Number(rule && rule.expected_amount);
+    if (!per || !Number.isFinite(amount)) return null;
+    return amount * per / 12 / intervalOf(rule);
+  }
+
+  /** Whether a rule is currently expecting anything at all. */
+  function isRunning(rule) {
+    return !!rule && rule.status === "active";
+  }
+
+  /**
+   * Expected monthly spending, grouped by currency.
+   *
+   * Grouped rather than converted, because converting a future amount at
+   * today's rate would state a figure the household has never been charged
+   * and will not be. The screen shows "€31.98 + $9.99 a month", which is
+   * what is actually known.
+   *
+   * Variable-amount rules are counted but reported separately, since their
+   * figure is an average of the past rather than a price.
+   */
+  function monthlyOutlook(rules, today) {
+    const byCurrency = {};
+    let variableCount = 0;
+    let counted = 0;
+    (rules || []).filter(isRunning).forEach((rule) => {
+      // A rule whose end date has passed costs nothing from here on.
+      const endsOn = rule.ends_on || rule.endsOn || null;
+      if (today && endsOn && today > endsOn) return;
+      const m = monthlyAmount(rule);
+      if (m == null) return;
+      const cur = String(rule.currency || "").toUpperCase() || "?";
+      const bucket = byCurrency[cur] || (byCurrency[cur] = { currency: cur, total: 0, count: 0, variable: 0 });
+      bucket.total += m;
+      bucket.count += 1;
+      counted += 1;
+      if ((rule.amount_mode || rule.amountMode) === "variable") {
+        bucket.variable += 1;
+        variableCount += 1;
+      }
+    });
+    return {
+      byCurrency: Object.keys(byCurrency).sort().map((k) => byCurrency[k]),
+      ruleCount: counted,
+      variableCount,
+    };
+  }
+
   const api = {
+    PER_YEAR,
+    isRunning,
+    intervalOf,
+    endsBefore,
+    monthlyAmount,
+    monthlyOutlook,
     CADENCES,
     CADENCE_NAMES,
     MIN_OCCURRENCES,
