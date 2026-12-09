@@ -443,7 +443,53 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | Phase | Status | Date | Tests | Notes |
 |---|---|---|---|---|
 | — | Roadmap written, awaiting approval | 2026-12-08 | 1236 passed, 0 failed (pre-existing suite) | No phase started |
-| 0 | Code complete; 2 owner actions outstanding | 2026-12-08 | **1323 passed, 0 failed** (+87 from migration replay) | See below |
+| 0 | Code complete; 2 owner actions outstanding | 2026-12-08 | 1323 passed, 0 failed (+87 from migration replay) | See below |
+| 0 | **DEPLOYED to production** | 2026-12-09 | 1237 passed, 0 failed | PRs #11, #12, #13 merged; all migrations applied, all 6 functions deployed. One manual step remains — see "Phase 0 closure" |
+
+### Phase 0 closure
+
+**Live in production as of `f8ac4a4`:**
+
+* All 19 migrations applied. `00000000000000_base_schema` was marked applied
+  by hand and never executed, as intended.
+* All six Edge Functions deployed.
+* Retention jobs installed — the 7-day purge now actually runs.
+* `create_household()` search_path fixed; invite codes now 128-bit.
+* Steffie & WJ timezone set to `America/Bogota`. Future imports file on the
+  correct local day.
+* The obsolete Jim & Melissa household removed; no auth account deleted;
+  Steffie & WJ's 1,229 expenses unchanged.
+
+**Two deploy failures on the way, both benign and both the same cause.** The
+workflow installs the Supabase CLI with `version: latest`, and an upstream
+release added an interactive confirmation to `db push` and to
+`functions deploy`. A GitHub runner has no terminal, so both exited 1
+reporting "Nothing was changed" — and nothing was. Fixed with `--yes` in
+PRs #12 and #13. **The CLI is still unpinned, so this class of break can
+recur**; pinning it is a one-line change nobody has approved yet.
+
+**THE ONE THING NOT DONE: the hourly Gmail sync is still not installed.**
+`gmail_cron_health()` will still report `ready: false`. pg_cron and pg_net
+are present, but both Vault entries are missing, so
+`ensure_gmail_hourly_sync()` no-ops. It cannot be automated from a session:
+it needs the plaintext `SYNC_CRON_SECRET`, which exists only as an Edge
+Function secret and is not readable through any tool here. Until it is done,
+every import is still a manual "Sync now" press.
+
+**Known and accepted, not defects to re-investigate:**
+
+* 54 historical expenses carry a `spent_on` one day later than the Bogota
+  date of their Gmail receipt timestamp. Left unchanged by decision. The
+  timestamps are delivery times, not transaction times, so a correction
+  would swap one approximation for another.
+* 72 unparsed messages; their raw bodies are now being purged on the
+  intended 7-day policy. Phase 3 builds the refund / ATM / cashback parsers
+  from new samples.
+* `touch_updated_at()`, `gmail_sync_cron_schedule()` and
+  `wise_transactions_default_transaction_id()` pin no `search_path`. All
+  SECURITY INVOKER; low risk; not Phase 0 scope.
+* The local replay runs PostgreSQL 16 in a cloud session while production
+  and CI run 17. CI is authoritative.
 
 ### Phase 0 detail
 
