@@ -50,13 +50,30 @@ production deploy.
 The deploy job, in order:
 
 1. Check out the exact merged commit (`ref: github.sha`)
-2. Install the Supabase CLI (`supabase/setup-cli@v1`)
+2. Install the Supabase CLI (`supabase/setup-cli@v1`), **pinned to 3.5.0**,
+   then print `supabase --version` into the log
 3. `supabase link --project-ref …` — non-interactive, no `supabase login`
 4. `supabase migration list --linked` — records local-vs-remote state in the log
 5. `supabase db push --linked --dry-run` — prints what *would* apply
 6. `supabase db push --linked` — applies **only** migrations not already
    recorded in `supabase_migrations.schema_migrations`
 7. `supabase functions deploy <name> --project-ref …` for six named functions
+
+### Why the CLI version is pinned
+
+It used to say `version: latest`, and on 2026-12-09 two deploys failed in a
+row because the 3.x line made `db push` and `functions deploy` interactive:
+a workflow that had worked for months started waiting for a keypress that
+never came. `latest` means the deploy's behaviour can change without anyone
+committing anything.
+
+3.5.0 was released 2026-12-01 and is the newest stable release, so it is what
+`latest` resolved to on every successful deploy since — the pin records what
+is already running rather than moving it. Step 2 now prints the version into
+the log, so the next bump can be read off a run instead of derived.
+
+To bump it: raise the version in `.github/workflows/deploy.yml`, watch the
+dry-run step, and expect new prompts to need new `--yes` flags.
 
 If any step fails, the remaining steps are skipped — so **a migration failure
 stops the function deploy**, and the database is never left behind code that

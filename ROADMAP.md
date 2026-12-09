@@ -1,6 +1,8 @@
 # OurSpending — multi-source financial integration roadmap
 
-**Status: awaiting approval for Phase 0. Nothing in phases 0–7 has been started.**
+**Status: Phases 0, 1 and 2 are COMPLETE and in production. Phase 3 is next.**
+Phase 2's engine is deployed but switched OFF behind `RECONCILE_ENABLED`; see
+"Phase 2 progress" in the status log and RUNBOOK.md step 10.
 
 This file is the persistent plan. It exists so a future Claude Code session can
 pick up development without re-deriving context. Read it first, then
@@ -226,17 +228,19 @@ exclusion that stops a credit-card payment being counted twice.
 
 **Database changes.**
 ```sql
-transaction_events(id, household_id, account_id, payment_method_id, source,
-                   source_event_id, confidence, amount_value, amount_currency,
-                   merchant_raw, occurred_at, expense_id, match_method,
-                   needs_review, review_reason, created_at)
-expenses.is_transfer, expenses.counterpart_account_id
+transaction_events(id, household_id, account_id, card_id, source,
+                   source_event_id, confidence, kind, direction, amount_value,
+                   amount_currency, merchant_raw, merchant_norm, occurred_at,
+                   external_ref, fingerprint, expense_id, match_method,
+                   needs_review, review_reason, suggested_expense_id,
+                   reviewed_at, reviewed_by, payload, created_at, updated_at)
+expenses.is_transfer, expenses.counterpart_account_id, expenses.manual_overrides
 ```
 Partial unique index on `(source, source_event_id)`. Dedupe layers become
 per-source policy rather than one global rule.
 
 **Files affected.** New migration; `_shared/reconciliation.ts` (new, pure);
-`_shared/import-core.ts` (route through the engine).
+`_shared/reconcile-import.ts` (new, the database half); `_shared/email-import-core.ts` (route through the engine behind the flag).
 
 **Acceptance criteria.**
 * Three events for one purchase (Apple Pay + Wise email + statement line) produce exactly **one** expense, at `settled`.
@@ -447,6 +451,7 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 0 | **COMPLETE** | 2026-12-09 | 1237 passed, 0 failed | PRs #11–#14. All migrations applied, 6 functions deployed, hourly cron installed and `ready: true`. First scheduled run pending — not a blocker |
 | 1 | Schema + backfill done; UI pending | 2026-12-09 | **1278 passed, 0 failed** (+37 accounts backfill, +4 replay) | See "Phase 1 progress" |
 | 1 | **COMPLETE** | 2026-12-09 | **1402 passed, 0 failed** (+124 on the previous row) | `account_cards`, the currency/rate registry and the Settings → Accounts UI. New: `tests/i18n.test.js`. See "Phase 1 progress" |
+| 2 | **COMPLETE** | 2026-12-09 | **1629 passed, 0 failed** (+227) | `transaction_events`, the matching engine and the review queue. Deployed OFF behind `RECONCILE_ENABLED`. New: `tests/reconciliation.test.ts`, `tests/reconcile-import.test.ts`, `tests/reconciliation-schema.test.js`. See "Phase 2 progress" |
 
 ### Phase 1 progress
 
@@ -526,6 +531,82 @@ receive it. Until that move happens, adding a currency is one INSERT for
 everything except its exchange rate, which still needs the pair in
 `households`. Phase 2 touches that write path anyway, which is where this
 belongs.
+
+### Phase 2 progress
+
+**Done — `20261209160000_transaction_events.sql`:**
+
+* `transaction_events` — every raw observation from every source. A Wise
+  email, an Apple Pay tap and a statement line describing one purchase are
+  three rows here and one row in `expenses`.
+* `expenses.is_transfer` and `counterpart_account_id` — a credit-card
+  repayment is excluded from spend, having already been counted when the card
+  was used.
+* `expenses.manual_overrides` plus the trigger that fills it. See below.
+* `transaction_review_queue`, a `security_invoker` view over the events a
+  decision was refused on.
+* `confidence_rank()` in SQL, mirroring the TypeScript, so a hand-written
+  repair cannot invert the ladder by accident. `migration-replay.test.js`
+  asserts the two agree value by value.
+
+**Done — `_shared/reconciliation.ts`, the pure engine.** The ladder of §2.3,
+in order, first answer wins: source identity → `external_ref` → account +
+amount + window **across sources only** → fuzzy → new. No AI, no clock it was
+not handed, no database. 97 assertions drive it directly.
+
+**Three decisions worth recording, because they are not obvious:**
+
+1. **Cross-source matching is restricted to other sources.** Two identical
+   events from ONE source are two purchases: that source already said so by
+   giving them distinct ids, and nothing in matching should overrule it. This
+   is the coffee case — two coffees a minute apart, same shop, same price —
+   and getting it wrong deletes money from the ledger silently, which is
+   worse than inflating it.
+
+2. **The fuzzy layer never merges.** ROADMAP §2.3 originally had it link and
+   flag; the requirement that followed was explicit that ambiguous matches go
+   to a review queue *instead of* being merged. So a pre-authorisation that
+   drifts from its settlement is stored, flagged `fuzzy_candidate`, and its
+   candidate recorded in `suggested_expense_id`. Nothing is lost while it
+   waits: the observation is recorded, only the ledger entry is pending.
+
+3. **Where several candidates match equally**, the engine asks only when the
+   answer matters. Candidates that are indistinguishable on everything that
+   would be copied produce the same ledger whichever is chosen, so it chooses
+   — deterministically, earliest first in a total order. Candidates that
+   differ go to review.
+
+**Manual corrections.** `expenses.manual_overrides` lists the columns a
+PERSON has edited, appended by a database trigger rather than by a call site,
+so the protection cannot be forgotten at a new one. The trigger tells a
+person from the engine by `current_user`: PostgREST sets the role per request,
+the engine runs as `service_role`, and anything else is treated as a person —
+which errs the safe way, since a hand-written repair IS a manual correction.
+The engine then refuses to write any column named there, whatever the
+confidence of the event. A statement can still raise `verification` and fix
+the columns nobody touched.
+
+**Refunds.** `expenses.amount_orig` carries no positivity constraint
+(verified against production), so a refund is a negative expense and every
+existing total, filter and chart subtracts it with no special case. Phase 3
+adds the parser templates that actually produce them.
+
+**Deployed OFF.** `RECONCILE_ENABLED` is unset, so the Wise/Gmail import runs
+exactly the path it ran before and every existing test passes unchanged.
+Rollback is unsetting a variable; there is nothing to migrate back, because
+every event row is additive and inert while the flag is off. RUNBOOK.md
+step 10 has the switch-on procedure and the first-hour queries.
+
+**Not in this phase, deliberately:** the review queue has no screen. That is
+Phase 7's "the review queue is actionable (approve/merge/discard)", and
+building a second one here would be work thrown away. Until then, acting on a
+row is SQL — documented in RUNBOOK step 10.
+
+**Carried from Phase 1, still open.** The `{usdPerEur, copPerEur}` pair still
+computes `amount_eur` on every write. `household_rates` is still empty. Phase
+2 touched the write path but behind a flag, so moving the rate lookup now
+would have changed the OLD path's behaviour too — exactly what "Wise must
+keep working at every point" forbids. It belongs with Phase 3's cutover.
 
 ### Phase 0 closure
 
