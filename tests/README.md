@@ -23,6 +23,7 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node tests/expense-display.test.js
     node tests/control-dashboard.test.js
     node tests/recurrence.test.js
+    node tests/security-audit.test.js          # needs PostgreSQL — see below
     node --experimental-strip-types tests/recurring-match.test.ts
     node tests/control-dashboard-schema.test.js # needs PostgreSQL — see below
     node tests/recurrence-schema.test.js        # needs PostgreSQL — see below
@@ -543,6 +544,26 @@ amount becomes the new price, and the old one is kept so the change can be
 named rather than merely flagged. And a cancelled subscription is tested to
 stop being a problem after three silent periods, because a list of real
 problems that never empties is a list nobody reads.
+
+`security-audit.test.js` is the only test here that checks the schema as a
+WHOLE rather than one feature's guarantees, and it is written as a sweep
+rather than a list of known names — so a table or function added next month
+is covered the day it appears. A hand-kept list is a list that gets
+forgotten.
+
+It asserts that every table in `public` has RLS, that every view is
+`security_invoker` (one that is not runs with its owner's rights and
+silently bypasses the RLS beneath it — a cross-household leak), that every
+function pins `search_path`, and that no function returning `trigger` is
+executable by `anon` or `authenticated`. That last sweep is what found five
+trigger functions the database linter had not named, including
+`touch_updated_at` and `record_manual_expense_edits`.
+
+It then does the end-to-end version: inserts a real expense, switches to
+`anon`, and reads fifteen tables. Not "is the grant right" but "does an
+unauthenticated client get anything", which is the only question that
+matters — and it checks the row really is there for an authorised reader, so
+the sweep cannot pass because the tables were empty.
 
 `recurring-match.test.ts` covers the one question the reconciliation engine
 asks about subscriptions: a charge it is about to record as new looks very
