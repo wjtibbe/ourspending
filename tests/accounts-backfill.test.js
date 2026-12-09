@@ -76,7 +76,12 @@ if (!reachable()) {
 // --- build the pre-Phase-1 world ------------------------------------------
 
 const all = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql")).sort();
-const before = all.filter((f) => f !== PHASE1);
+// Everything that predates the migration under test. The ones that come
+// AFTER it are applied further down, in order, because they build on what it
+// creates -- 20261209140000 adds account_cards, which references accounts, so
+// folding it in here would fail before the test ever ran.
+const before = all.filter((f) => f < PHASE1);
+const after = all.filter((f) => f > PHASE1);
 
 admin(`drop database if exists ${DB}`);
 admin(`create database ${DB}`);
@@ -275,6 +280,50 @@ console.log("\n-- the currency registry replaces the hard-coded lists --");
     ok === null, ok ?? "");
   psql(["-q", "-c", `delete from public.expenses where note='nairobi';
                      delete from public.currencies where code='KES'`]);
+}
+
+console.log("\n-- the later migrations land on a backfilled database --");
+{
+  // The backfill is not the end of Phase 1: 20261209140000 adds cards and
+  // per-household rates on top of it, and drops accounts.wallet_card_names.
+  // Applying it to a database that already HAS backfilled expenses is the
+  // case production will actually meet, and it must still not touch money.
+  const beforeLater = snap();
+  check("there are later migrations to apply (" + after.length + ")", after.length > 0);
+  for (const f of after) psql(["-q", "-f", path.join(MIGRATIONS, f)]);
+  check("no expense changed when the later migrations ran",
+    snap().digest === beforeLater.digest);
+  check("account_cards exists", scalar("select to_regclass('public.account_cards') is not null") === "t");
+  check("household_rates exists", scalar("select to_regclass('public.household_rates') is not null") === "t");
+  check("the per-account wallet name array is gone, replaced by per-card names",
+    scalar(`select count(*) from information_schema.columns
+             where table_name='accounts' and column_name='wallet_card_names'`) === "0");
+  check("a card can be attached to a backfilled account",
+    (() => {
+      const acc = scalar("select id::text from public.accounts where label='ABN Current'");
+      psql(["-q", "-c", `insert into public.account_cards (account_id, label, kind, last4)
+                         values ('${acc}', 'Willem debit', 'debit', '1234')`]);
+      return scalar(`select count(*) from public.account_cards
+                      where account_id='${acc}' and last4='1234'`) === "1";
+    })());
+  check("two cards on one account can belong to different people",
+    (() => {
+      const acc = scalar("select id::text from public.accounts where label='ABN Current'");
+      const uid = scalar("select id::text from auth.users limit 1");
+      psql(["-q", "-c", `insert into public.account_cards (account_id, label, kind, owner_user_id)
+                         values ('${acc}', 'Steffie debit', 'debit', '${uid}')`]);
+      return scalar(`select count(*) from public.account_cards where account_id='${acc}'`) === "2";
+    })());
+  check("a second Wallet name identical to the first is refused",
+    (() => {
+      const acc = scalar("select id::text from public.accounts where label='ABN Current'");
+      psql(["-q", "-c", `update public.account_cards set wallet_card_name='abn debit 1234'
+                          where label='Willem debit'`]);
+      return (expectFail(`update public.account_cards set wallet_card_name='ABN Debit 1234'
+                           where label='Steffie debit'`) || "")
+        .includes("account_cards_wallet_name_unique");
+    })(),
+    "Phase 4 maps an Apple Pay event to exactly one card by that name");
 }
 
 console.log("\n-- household isolation --");

@@ -500,6 +500,62 @@ console.log("\n-- every select() in app.js names columns that exist --");
     "budgets has no id column; its PK is (household_id, category)");
 }
 
+console.log("\n-- the rows the Accounts screen WRITES name only real columns --");
+{
+  // The other half of the same hazard. PostgREST rejects the whole request
+  // for an unknown column on a write as readily as on a select, and a write
+  // has no select= for the check above to read. accounts.js builds those rows
+  // in one place precisely so their keys can be checked here, against the
+  // schema the migrations just produced rather than against a list restated
+  // in a test.
+  const A = require(path.join(REPO, "accounts.js"));
+  const columnExists = (table, col) => scalar(`select count(*) from information_schema.columns
+      where table_schema='public' and table_name='${table}' and column_name='${col}'`) === "1";
+
+  const rows = {
+    accounts: A.accountRow({
+      label: "x", institution: "y", kind: "credit_card", currency: "EUR",
+      owner_user_id: null, settles_to_account_id: null, active: true,
+    }, "00000000-0000-0000-0000-000000000000"),
+    account_cards: A.cardRow({
+      account_id: "00000000-0000-0000-0000-000000000000", label: "x",
+      kind: "debit", last4: "1234", wallet_card_name: "x", owner_user_id: null,
+    }),
+  };
+
+  let checkedW = 0;
+  const badW = [];
+  for (const [table, row] of Object.entries(rows)) {
+    const keys = Object.keys(row);
+    check(`${table}: row has columns to check (${keys.length})`, keys.length >= 5);
+    for (const k of keys) {
+      checkedW++;
+      if (!columnExists(table, k)) badW.push(`${table}.${k}`);
+    }
+  }
+  check(`all ${checkedW} written columns exist in the real schema`,
+    badW.length === 0, badW.join(", "));
+
+  // Every NOT NULL column without a default must be present in an insert, or
+  // the first create from the UI fails at runtime instead of here.
+  for (const table of Object.keys(rows)) {
+    const required = scalar(`select coalesce(string_agg(column_name, ','), '')
+        from information_schema.columns
+       where table_schema='public' and table_name='${table}'
+         and is_nullable='NO' and column_default is null`)
+      .split(",").filter(Boolean);
+    const missing = required.filter((c) => !(c in rows[table]));
+    check(`${table}: the insert supplies every mandatory column`,
+      missing.length === 0, missing.join(", "));
+  }
+
+  // And the archive patch really is only a flag -- no delete, no expense.
+  check("the archive patch writes active=false and nothing else",
+    JSON.stringify(A.archivePatch()) === '{"active":false}');
+  check("accounts.active exists to receive it", columnExists("accounts", "active")
+    && columnExists("account_cards", "active"));
+}
+
 try { admin(`drop database if exists ${DB}`); } catch { /* best effort */ }
 
 console.log(`\n${pass} passed, ${fail} failed`);
