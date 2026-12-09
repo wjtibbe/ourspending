@@ -2461,6 +2461,12 @@ function SettingsPage({
   }), /*#__PURE__*/React.createElement(ImportHealth, {
     hhId: hhId
   })),
+  // ===== STATEMENTS =====
+  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_statements")), /*#__PURE__*/React.createElement(StatementImport, {
+    accounts: accounts || [],
+    showToast: showToast,
+    onChanged: onHouseholdChanged
+  })),
   // ===== APPLE PAY =====
   household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_apple_pay")), /*#__PURE__*/React.createElement(ApplePaySettings, {
     user: user,
@@ -2973,6 +2979,235 @@ function GmailDisconnectModal({
     disabled: busy,
     onClick: onCancel
   }, t("cancel"))));
+}
+
+// ---------- Settings -> Statements (Phase 5) ----------
+//
+// Upload, preview, confirm. The file is read in the browser, sent once to be
+// parsed in memory, and never stored anywhere — the preview comes back with
+// the normalised transactions, and confirming sends those back rather than
+// the file again. So nothing approves a re-parse of something the person
+// never saw.
+//
+// The summary before confirming is the point of the whole screen. A
+// statement overlapping one already imported is the normal case, not an
+// error, and seeing "28 already imported, 3 new" is what makes that obvious
+// instead of alarming.
+
+const STATEMENT_OUTCOME_ICON = {
+  new: "✨",
+  matched: "🔗",
+  duplicate: "⏭️",
+  review: "❓",
+  skipped: "–"
+};
+
+function StatementImport({
+  accounts,
+  showToast,
+  onChanged
+}) {
+  const [accountId, setAccountId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [fileName, setFileName] = useState(null);
+  const [done, setDone] = useState(null);
+  const active = (accounts || []).filter(a => a.active !== false);
+  useEffect(() => {
+    if (!accountId && active.length) setAccountId(active[0].id);
+  }, [active.length]);
+  const call = async payload => {
+    const {
+      data: {
+        session
+      }
+    } = await db.auth.getSession();
+    const res = await fetch(SUPABASE_URL + "/functions/v1/statement-import", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        apikey: SUPABASE_ANON_KEY,
+        authorization: "Bearer " + (session ? session.access_token : "")
+      },
+      body: JSON.stringify(payload)
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error ? t("st_err_" + body.error) === "st_err_" + body.error ? body.error : t("st_err_" + body.error) : String(res.status));
+    return body;
+  };
+  const onFile = async e => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    setErr(null);
+    setDone(null);
+    setPreview(null);
+    setFileName(file.name);
+    setBusy(true);
+    try {
+      // Read in the browser. The file itself never touches storage, and the
+      // only copy that leaves the device is the one this call parses in
+      // memory.
+      const text = await file.text();
+      const body = await call({
+        mode: "preview",
+        text,
+        accountId
+      });
+      setPreview(body);
+    } catch (e2) {
+      setErr(t("st_failed") + (e2.message || String(e2)));
+    }
+    setBusy(false);
+    // Let the same file be chosen again after a correction.
+    e.target.value = "";
+  };
+  const confirm = async () => {
+    if (!preview) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      // Only what was previewed. Nothing is re-parsed, so what is written is
+      // exactly what was on screen.
+      const toWrite = preview.transactions.filter(r => r.outcome !== "duplicate");
+      const body = await call({
+        mode: "commit",
+        accountId,
+        transactions: toWrite
+      });
+      setDone(body.results);
+      setPreview(null);
+      showToast(t("st_imported"));
+      if (onChanged) onChanged();
+    } catch (e2) {
+      setErr(t("st_failed") + (e2.message || String(e2)));
+    }
+    setBusy(false);
+  };
+  const counts = preview ? preview.counts : null;
+  const willWrite = preview ? preview.transactions.filter(r => r.outcome !== "duplicate").length : 0;
+  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("st_hint")), err && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, err), !active.length && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, t("st_no_accounts")), active.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("st_account")), /*#__PURE__*/React.createElement("select", {
+    style: S.input,
+    value: accountId,
+    onChange: e => {
+      setAccountId(e.target.value);
+      setPreview(null);
+    }
+  }, active.map(a => /*#__PURE__*/React.createElement("option", {
+    key: a.id,
+    value: a.id
+  }, a.label + " · " + a.currency))), /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("st_file")), /*#__PURE__*/React.createElement("input", {
+    type: "file",
+    accept: ".csv,.txt,.xml,.sta,.940,text/csv,text/plain,application/xml,text/xml",
+    style: {
+      ...S.input,
+      padding: 8
+    },
+    disabled: busy,
+    onChange: onFile
+  }), /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("st_formats"))), busy && /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("st_working")),
+  // ---- the summary, before anything is written ----
+  preview && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.provCard,
+      padding: 12,
+      marginTop: 12
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontWeight: 600
+    }
+  }, t("st_preview_title", {
+    file: fileName || "",
+    format: t("st_format_" + preview.format) === "st_format_" + preview.format ? preview.format : t("st_format_" + preview.format)
+  })), ["new", "matched", "duplicate", "review"].map(k => /*#__PURE__*/React.createElement("div", {
+    key: k,
+    style: {
+      ...S.namesRow,
+      marginTop: 6,
+      fontSize: 13
+    }
+  }, /*#__PURE__*/React.createElement("span", null, STATEMENT_OUTCOME_ICON[k]), /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1
+    }
+  }, t("st_outcome_" + k)), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontWeight: 600
+    }
+  }, counts[k]))), /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("st_outcome_help")), !preview.engineEnabled && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, t("st_engine_off")),
+  // A short sample, so a wrong column mapping is visible BEFORE import
+  // rather than afterwards.
+  /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("st_sample")), preview.transactions.slice(0, 5).map((r, i) => /*#__PURE__*/React.createElement("div", {
+    key: i,
+    style: {
+      ...S.namesRow,
+      marginTop: 4,
+      fontSize: 12
+    }
+  }, /*#__PURE__*/React.createElement("span", null, STATEMENT_OUTCOME_ICON[r.outcome]), /*#__PURE__*/React.createElement("span", {
+    style: {
+      width: 82,
+      color: "var(--muted)"
+    }
+  }, r.bookedOn), /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, r.counterparty || r.description || "—"), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontWeight: 600,
+      color: Number(r.amount) < 0 ? "var(--ink)" : "var(--green)"
+    }
+  }, window.Accounts.formatMoney(Number(r.amount), r.currency, CURRENCY_REGISTRY, numLocale())))), /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.primaryBtn,
+      opacity: busy || !willWrite || !preview.engineEnabled ? 0.6 : 1
+    },
+    disabled: busy || !willWrite || !preview.engineEnabled,
+    onClick: confirm
+  }, t("st_confirm", {
+    count: willWrite
+  })), /*#__PURE__*/React.createElement("button", {
+    style: S.ghostBtn,
+    disabled: busy,
+    onClick: () => setPreview(null)
+  }, t("cancel"))),
+  // ---- what happened ----
+  done && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.okBox,
+      marginTop: 12
+    }
+  }, t("st_done", {
+    imported: done.imported,
+    linked: done.linked,
+    held: done.held
+  })));
 }
 
 // ---------- Settings -> Apple Pay (Phase 4) ----------
