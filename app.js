@@ -4047,6 +4047,26 @@ const VERIFY_ICON = {
   observed: "📱",
   manual: "✍️"
 };
+// Phase 6. `due` and `arrived` are not problems and are coloured as such;
+// only `missed` and a price change are.
+const RECUR_STATE_ICON = {
+  arrived: "✅",
+  due: "📅",
+  late: "⏰",
+  missed: "⚠️",
+  ended: "⏹️",
+  no_history: "❓",
+  unknown: "❓"
+};
+const RECUR_STATE_SEVERITY = {
+  arrived: 0,
+  due: 0,
+  late: 1,
+  missed: 2,
+  ended: 0,
+  no_history: 1,
+  unknown: 1
+};
 
 /** A label for an account id that may no longer exist. */
 const accountLabel = (accounts, id) => {
@@ -4084,6 +4104,8 @@ function ControlCentre({
   const [dupes, setDupes] = useState([]);
   const [loading, setLoading] = useState(true);
   const [range, setRange] = useState("month");
+  const [rules, setRules] = useState([]);
+  const [busyRule, setBusyRule] = useState(null);
   // Which reads failed. Shown rather than swallowed: a panel that is empty
   // because a query errored looks exactly like a panel that is empty because
   // nothing is wrong, and those are opposite conclusions.
@@ -4106,14 +4128,15 @@ function ControlCentre({
         return [];
       }
     };
-    const [conns, apple, cov, gp, rec, unc, dup] = await Promise.all([
+    const [conns, apple, cov, gp, rec, unc, dup, rul] = await Promise.all([
       get("email", () => db.from("email_import_connections").select("*").eq("user_id", user.id).limit(1)),
       get("apple_pay", () => db.from("apple_pay_health").select("*").limit(1)),
       get("coverage", () => db.from("statement_coverage").select("*").eq("household_id", hhId)),
       get("gaps", () => db.from("statement_coverage_gaps").select("*").eq("household_id", hhId)),
       get("recent", () => db.from("recent_imported_transactions").select("*").eq("household_id", hhId).order("spent_on", { ascending: false }).limit(60)),
       get("unconfirmed", () => db.from("unconfirmed_transactions").select("*").eq("household_id", hhId).order("occurred_at", { ascending: false }).limit(50)),
-      get("duplicates", () => db.from("possible_duplicate_expenses").select("*").eq("household_id", hhId).limit(50))
+      get("duplicates", () => db.from("possible_duplicate_expenses").select("*").eq("household_id", hhId).limit(50)),
+      get("recurring", () => db.from("recurring_rules").select("*").eq("household_id", hhId))
     ]);
     setEmailConn(conns.length ? conns[0] : null);
     setAppleHealth(apple.length ? apple[0] : null);
@@ -4122,6 +4145,7 @@ function ControlCentre({
     setRecent(rec);
     setUnconfirmed(unc);
     setDupes(dup);
+    setRules(rul);
     setMissing(failed);
     setLoading(false);
   }, [hhId, user.id]);
@@ -4130,6 +4154,7 @@ function ControlCentre({
   }, [load]);
 
   const CD = window.ControlDashboard;
+  const RC = window.Recurrence;
   const now = new Date();
   const integrations = CD.integrationRows({
     emailConnection: emailConn,
@@ -4165,6 +4190,11 @@ function ControlCentre({
 
   const problems = integrations.filter(r => r.severity === 2).length;
   const attention = unconfirmed.length + dupes.length + gaps.length;
+  // Only CONFIRMED rules can want attention. A pattern the app merely
+  // noticed must never put a number on a chip.
+  const recurringAttention = RC.needsAttention(
+    rules.filter(r => r.status === "active"), expenses || [],
+    now.toISOString().slice(0, 10)).length;
 
   const paneBtn = (id, label, badge) => h("button", {
     key: id,
@@ -4489,6 +4519,212 @@ function ControlCentre({
         }))
   );
 
+  // =====================================================================
+  //  Recurring — expectations, kept apart from the ledger
+  // =====================================================================
+  //
+  // Everything in this pane is a FORECAST. `Recurrence.outlook()` returns
+  // objects with no `id`, no `amount_eur` and no `spent_on`, so nothing here
+  // can reach a total even by accident; what is rendered is `expectedOn` and
+  // `expectedAmount`, and the screen says so in words as well.
+  const recurringPane = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const active = rules.filter(r => r.status === "active");
+    const upcoming = RC.outlook(active, expenses || [], today, 45);
+    const attention = RC.needsAttention(active, expenses || [], today);
+    // Suggestions are about the PAST: "this happened three times, a month
+    // apart, for the same amount". Only a confirmed rule expects anything.
+    const suggestions = RC.detectRules(expenses || [], {
+      known: rules.map(r => [r.merchant_norm, r.currency, r.account_id || ""].join("|"))
+    });
+
+    const confirm = async s => {
+      setBusyRule(s.key);
+      const { error } = await db.from("recurring_rules").insert({
+        household_id: hhId,
+        account_id: s.account_id,
+        card_id: s.card_id,
+        merchant_norm: s.merchant_norm,
+        label: s.label,
+        currency: s.currency,
+        cadence: s.cadence,
+        anchor_day: s.cadence === "weekly" || s.cadence === "fortnightly" ? null : s.anchor_day,
+        expected_amount: s.expected_amount,
+        previous_amount: s.previous_amount,
+        tolerance_pct: s.tolerance_pct,
+        status: "active",
+        source: "detected",
+        confirmed_by: user.id
+      });
+      setBusyRule(null);
+      if (error) showToast(t("save_failed") + error.message);
+      else { showToast(t("rc_confirmed")); load(); }
+    };
+
+    const dismiss = async s => {
+      setBusyRule(s.key);
+      const { error } = await db.from("recurring_rules").insert({
+        household_id: hhId,
+        account_id: s.account_id,
+        card_id: s.card_id,
+        merchant_norm: s.merchant_norm,
+        label: s.label,
+        currency: s.currency,
+        cadence: s.cadence,
+        anchor_day: s.cadence === "weekly" || s.cadence === "fortnightly" ? null : s.anchor_day,
+        expected_amount: s.expected_amount,
+        tolerance_pct: s.tolerance_pct,
+        // Stored rather than forgotten, precisely so it is never suggested
+        // again. A screen that asks the same question every month is a
+        // screen that gets ignored.
+        status: "dismissed",
+        source: "detected",
+        confirmed_by: user.id
+      });
+      setBusyRule(null);
+      if (error) showToast(t("save_failed") + error.message);
+      else load();
+    };
+
+    const setStatus = async (rule, status) => {
+      setBusyRule(rule.id);
+      const { error } = await db.from("recurring_rules").update({ status }).eq("id", rule.id);
+      setBusyRule(null);
+      if (error) showToast(t("save_failed") + error.message);
+      else load();
+    };
+
+    const amountOf = (value, cur) =>
+      window.Accounts.formatMoney(Number(value), cur, CURRENCY_REGISTRY, numLocale());
+
+    return h("div", null,
+      h("div", { style: S.privacyNote }, t("rc_hint")),
+
+      // ---- what wants a person ----
+      attention.length > 0 && h(React.Fragment, null,
+        h("h3", { style: { ...S.fieldLabel, marginTop: 16 } }, t("rc_attention")),
+        attention.map(s => h("div", {
+          key: "att-" + s.ruleId,
+          style: { ...S.provCard, padding: 12, borderLeft: "3px solid var(--danger)" }
+        },
+          h("div", { style: S.provHead },
+            h("span", { style: { fontSize: 18 } }, RECUR_STATE_ICON[s.state] || "⚠️"),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: S.provName }, s.label),
+              h("div", { style: S.provMeta },
+                s.priceChanged
+                  ? t("rc_price_changed", {
+                    from: amountOf(s.previousAmount, s.currency),
+                    to: amountOf(s.lastAmount, s.currency)
+                  })
+                  : t("rc_missed_detail", {
+                    on: s.nextExpectedOn, days: s.daysLate
+                  })))),
+          h("div", { style: { ...S.privacyNote, marginTop: 6 } },
+            s.priceChanged ? t("rc_price_changed_help") : t("rc_missed_help"))))),
+
+      // ---- the forecast ----
+      h("h3", { style: { ...S.fieldLabel, marginTop: 18 } }, t("rc_upcoming")),
+      h("div", { style: S.privacyNote }, t("rc_upcoming_hint")),
+      !upcoming.length
+        ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("rc_upcoming_none"))
+        : upcoming.map(e => h("div", {
+          key: "up-" + e.ruleId,
+          style: { ...S.namesRow, marginTop: 10, fontSize: 13, gap: 8 }
+        },
+          h("span", null, RECUR_STATE_ICON[e.state] || "📅"),
+          h("div", { style: { flex: 1, minWidth: 0 } },
+            h("div", {
+              style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
+            }, e.label),
+            h("div", { style: S.provMeta },
+              [t("rc_state_" + e.state), e.expectedOn,
+                t("rc_cadence_" + e.cadence)].join(" · "))),
+          h("span", {
+            style: {
+              fontWeight: 600,
+              // Muted, because this has not happened. A forecast rendered in
+              // the same weight as a real amount is a forecast somebody will
+              // read as a charge.
+              color: RECUR_STATE_SEVERITY[e.state] === 2 ? "var(--danger)" : "var(--muted)"
+            }
+          }, "≈ " + amountOf(e.expectedAmount, e.currency)))),
+
+      // ---- confirmed rules ----
+      h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("rc_active")),
+      !active.length
+        ? h("div", { style: S.privacyNote }, t("rc_active_none"))
+        : active.map(r => {
+          const st = RC.ruleStatus(r, expenses || [], today);
+          return h("div", { key: r.id, style: { ...S.provCard, padding: 12 } },
+            h("div", { style: S.provHead },
+              h("span", { style: { fontSize: 18 } }, RECUR_STATE_ICON[st.state] || "📅"),
+              h("div", { style: { flex: 1, minWidth: 0 } },
+                h("div", { style: S.provName }, r.label),
+                h("div", { style: S.provMeta },
+                  [t("rc_cadence_" + r.cadence),
+                    amountOf(r.expected_amount, r.currency),
+                    accountLabel(accounts, r.account_id)].join(" · "))),
+              h("span", {
+                style: {
+                  ...S.provPill,
+                  background: "var(--bg)",
+                  color: RECUR_STATE_SEVERITY[st.state] === 2 ? "var(--danger)" : "var(--muted)"
+                }
+              }, t("rc_state_" + st.state))),
+            factRow(r.id + "-last", t("rc_last_charge"),
+              st.lastSeenOn || t("cc_never")),
+            factRow(r.id + "-next", t("rc_next_expected"),
+              st.nextExpectedOn || "—"),
+            h("div", { style: { ...S.namesRow, marginTop: 8, gap: 8 } },
+              h("button", {
+                style: S.miniBtn,
+                disabled: busyRule === r.id,
+                onClick: () => setStatus(r, "ended")
+              }, t("rc_mark_ended")),
+              h("button", {
+                style: S.miniBtn,
+                disabled: busyRule === r.id,
+                onClick: () => setStatus(r, "dismissed")
+              }, t("rc_stop_tracking"))));
+        }),
+
+      // ---- suggestions ----
+      h("h3", { style: { ...S.fieldLabel, marginTop: 22 } }, t("rc_suggested")),
+      h("div", { style: S.privacyNote }, t("rc_suggested_hint")),
+      !suggestions.length
+        ? h("div", { style: { ...S.privacyNote, marginTop: 6 } }, t("rc_suggested_none"))
+        : suggestions.map(s => h("div", { key: s.key, style: { ...S.provCard, padding: 12 } },
+          h("div", { style: S.provHead },
+            h("span", { style: { fontSize: 18 } }, "🔁"),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: S.provName }, s.label),
+              h("div", { style: S.provMeta },
+                t("rc_seen_times", {
+                  count: s.occurrences,
+                  cadence: t("rc_cadence_" + s.cadence),
+                  amount: amountOf(s.expected_amount, s.currency)
+                })))),
+          s.price_changed && h("div", { style: { ...S.privacyNote, marginTop: 6 } },
+            t("rc_price_changed", {
+              from: amountOf(s.previous_amount, s.currency),
+              to: amountOf(s.expected_amount, s.currency)
+            })),
+          factRow(s.key + "-span", t("rc_between"),
+            s.first_seen_on + " → " + s.last_seen_on),
+          h("div", { style: { ...S.namesRow, marginTop: 10, gap: 8 } },
+            h("button", {
+              style: { ...S.miniBtn, borderColor: "var(--green)", color: "var(--green)" },
+              disabled: busyRule === s.key,
+              onClick: () => confirm(s)
+            }, t("rc_confirm")),
+            h("button", {
+              style: S.miniBtn,
+              disabled: busyRule === s.key,
+              onClick: () => dismiss(s)
+            }, t("rc_not_a_subscription"))))));
+  };
+
   return h("div", null,
     h("h2", { style: S.pageTitle }, t("cc_title")),
     h("div", { style: S.chipRow },
@@ -4496,6 +4732,7 @@ function ControlCentre({
       paneBtn("activity", t("cc_pane_activity")),
       paneBtn("coverage", t("cc_pane_coverage"), gaps.length || null),
       paneBtn("checks", t("cc_pane_checks"), attention || null),
+      paneBtn("recurring", t("cc_pane_recurring"), recurringAttention || null),
       paneBtn("breakdown", t("cc_pane_breakdown")),
       paneBtn("connect", t("cc_pane_connect"))),
     h("div", { style: { ...S.namesRow, marginTop: 4, justifyContent: "flex-end" } },
@@ -4505,6 +4742,7 @@ function ControlCentre({
     pane === "activity" && activityPane(),
     pane === "coverage" && coveragePane(),
     pane === "checks" && checksPane(),
+    pane === "recurring" && recurringPane(),
     pane === "breakdown" && breakdownPane(),
     pane === "connect" && connectPane());
 }

@@ -169,6 +169,9 @@ Everything below now lives behind **📡** in the header, not in Settings.
 - **Checks** — the review queue (usually empty), observations a statement
   never confirmed, and anything that looks recorded twice. Nothing here acts
   on its own.
+- **Recurring** — subscriptions: what is expected next, what did not
+  arrive, and which prices went up. Everything on it is a forecast; nothing
+  there is in any total and nothing there creates a transaction.
 - **Breakdown** — spending by person, account, payment method and category,
   with refunds, cashback, fees and transfers kept apart.
 - **Connect** — connecting the mailbox and setting up Apple Pay.

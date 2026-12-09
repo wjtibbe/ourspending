@@ -22,7 +22,9 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/statement-import.test.ts
     node tests/expense-display.test.js
     node tests/control-dashboard.test.js
+    node tests/recurrence.test.js
     node tests/control-dashboard-schema.test.js # needs PostgreSQL — see below
+    node tests/recurrence-schema.test.js        # needs PostgreSQL — see below
     node tests/accounts.test.js
     node tests/i18n.test.js
     node tests/sync-health.test.js
@@ -508,6 +510,53 @@ refund, cashback, a Wise fee, a €500 Amex bill and a typed row with no
 account — and the assertion with the most weight is that €500 appears in the
 transfer line and nowhere near the net figure, because counting it would
 count the purchases it pays for a second time.
+
+`recurrence.test.js` covers subscription detection and the forecast. Three
+things carry the weight, and only one of them is arithmetic.
+
+The first is that **an expectation is not an expense**. The forecast objects
+are asserted to have no `id`, no `amount_eur` and no `spent_on`, and then —
+belt and braces — a list of forecasts is run through `netTotalEUR`, the same
+function the dashboard totals real expenses with, and asserted to come back
+zero. Concatenating forecasts onto real expenses must leave the total
+unchanged. Double counting a subscription is therefore not something that has
+to be remembered; it is something the data shape does not permit.
+
+The second is that **false positives are the real failure**. A subscription
+list containing the weekly groceries is a list nobody opens, so most of the
+detection tests are about what is NOT detected: weekly groceries at the same
+shop (regular, but the amounts wander), a repeated amount at no particular
+interval, two occurrences rather than three, a run with one irregular gap in
+it, two charges on the same day, and a credit-card bill — whose amount is
+whatever happened to be spent, so an expected figure for it would be invented.
+
+The third is **month arithmetic**. A subscription billed on the 31st is billed
+on the 28th in February and on the **31st again** in March. `setMonth` gives
+2 March, and a rule that drifts a day every cycle ends up expecting a charge
+in the wrong month and crying wolf when it does not come. There are tests for
+leap years and for the clamp coming back.
+
+A price rise is tested as a thing that must be **surfaced**, not absorbed: a
+run of 9.99 followed by a run of 13.99 is still one subscription, the expected
+amount becomes the new price, and the old one is kept so the change can be
+named rather than merely flagged. And a cancelled subscription is tested to
+stop being a problem after three silent periods, because a list of real
+problems that never empties is a list nobody reads.
+
+`recurrence-schema.test.js` proves what the comments in the migration only
+claim. "Advisory only — no expense is created automatically from a rule" is
+worth nothing as prose, so the test enumerates the table's triggers, searches
+every recurrence-named function for a write to `public.expenses`, and checks
+that no table of expected payments exists at all. It ends by asserting that
+after creating, updating and dismissing rules throughout the file, the
+expenses table is still empty. Those checks keep holding if somebody adds a
+convenience trigger later.
+
+It also covers the unique index's `coalesce`: a plain unique index treats
+NULLs as distinct, so without it a household gets two rules for the same
+account-less merchant and two alarms for one charge. And a month-based
+cadence is rejected without a billing day, because a forecast with nothing to
+anchor to is a guess.
 
 `control-dashboard-schema.test.js` covers the half that lives in the
 database. `statement_imports` has SELECT, INSERT and DELETE policies and

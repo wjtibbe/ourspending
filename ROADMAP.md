@@ -380,17 +380,22 @@ did not arrive, and reconcile subscriptions against their expected amount.
 
 **Dependencies.** Phases 2, 5 — needs reliable settled history to learn from.
 
-**Database changes.** `recurring_rules(id, household_id, payment_method_id,
-merchant_pattern, expected_amount, currency, cadence, next_expected_on, active)`.
+**Database changes.** As built: `recurring_rules` only, and it holds no
+`next_expected_on` — the next date is derived from the last real charge, so a
+stored one could only ever be stale.
 
-**Files affected.** `_shared/recurrence.ts` (new, pure), `app.js`, new migration.
+**Files affected.** `recurrence.js` (new, pure, shared by the browser and the
+tests rather than an Edge Function module: every part of this phase runs in
+the browser), `app.js`, `i18n.js`, one migration.
 
 **Acceptance criteria.** A monthly subscription is detected after three
 occurrences; a missed charge is flagged; a price change is surfaced rather than
 silently accepted.
 
-**Required tests.** Detection across cadences; false-positive resistance on
-irregular spending; price-change detection.
+**Required tests.** `tests/recurrence.test.js` for the cadences, the
+false-positive refusals, price-change detection and the proof that a forecast
+cannot reach a total; `tests/recurrence-schema.test.js` for the table and for
+the absence of anything that could write an expense.
 
 **Migration & rollback.** Additive, advisory only — no expense is created
 automatically from a rule.
@@ -466,6 +471,7 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 4 | **COMPLETE** pending real-device tests | 2026-12-09 | **1929 passed, 0 failed** (+138) | Apple Pay webhook, per-person revocable tokens, Wallet-card mapping, in-app setup guide and health. Plus the four Phase-3 follow-up decisions. New: `tests/apple-pay.test.ts`, `APPLE_PAY_SETUP.md`. See "Phase 4 progress" |
 | 5 | **COMPLETE** for the published formats; 4 provider CSVs need real samples | 2026-12-09 | **2077 passed, 0 failed** (+148) | CAMT.053 and MT940 from their specifications, a generic delimited reader with a confirmed mapping, preview-then-commit with new/matched/duplicate/review counts, no raw file retained. New: `tests/statement-parsing.test.ts`, `tests/statement-import.test.ts`, `STATEMENT_FORMATS.md`, `ACTIVATION.md`. See "Phase 5 progress" |
 | 7 | **COMPLETE** | 2026-12-09 | **2266 passed, 0 failed** (+189) | The control centre: integration health, activity with source and verification, statement coverage and gaps, unconfirmed transactions, possible duplicates, spending breakdown. `statement_imports` plus five read-only views, `expenses.card_id`. New: `tests/control-dashboard.test.js`, `tests/control-dashboard-schema.test.js`, `control-dashboard.js`. **Taken before Phase 6 at the owner's instruction.** See "Phase 7 progress" |
+| 6 | **COMPLETE** | 2026-12-09 | **2383 passed, 0 failed** (+117) | Recurring payments and subscriptions. Detection after three occurrences at one cadence and one price, a forecast that is structurally not an expense, missed charges and price rises surfaced. `recurring_rules` only. New: `tests/recurrence.test.js`, `tests/recurrence-schema.test.js`, `recurrence.js` |
 
 ### Phase 1 progress
 
@@ -545,6 +551,64 @@ receive it. Until that move happens, adding a currency is one INSERT for
 everything except its exchange rate, which still needs the pair in
 `households`. Phase 2 touches that write path anyway, which is where this
 belongs.
+
+### Phase 6 progress
+
+**An expectation is not an expense, and that is enforced by shape rather than
+by discipline.** Netflix will probably charge €13.99 on the 4th; that is a
+forecast, not money that has left an account. There is therefore no table of
+expected payments, no trigger that materialises one, and no function that
+turns a rule into a ledger row. The forecast is computed in `recurrence.js`
+at read time, and the objects it returns deliberately have no `id`, no
+`amount_eur` and no `spent_on` — so anything that totals expenses reads
+nothing from them. A test runs a list of forecasts through `netTotalEUR`,
+the app's own totalling function, and asserts zero; another asserts that
+concatenating forecasts onto real expenses leaves the total unchanged.
+"Without double counting" is not a rule anyone has to remember.
+
+`tests/recurrence-schema.test.js` turns the migration's "advisory only" from
+prose into a fact: it enumerates the table's triggers, searches every
+recurrence-named function for a write to `public.expenses`, checks that no
+table of expected payments exists, and ends by asserting the expenses table
+is still empty after a file full of rule changes.
+
+**Detection is a claim about the past; only a person's confirmation makes it
+a claim about the future.** A pattern needs three occurrences, one consistent
+cadence across every gap, and a stable amount. A detected pattern appears as
+a *suggestion*; it expects nothing, and nothing can go missing, until
+someone confirms it. A guess that raises an alarm is worse than no guess.
+
+**The refusals are the feature.** Weekly groceries at the same shop are
+regular as clockwork and are not a subscription, because the amounts wander.
+Nor is a repeated amount at no particular interval, nor a run with one
+irregular gap in it, nor two charges on the same day. And a credit-card bill
+is excluded on principle: its amount is whatever happened to be spent, so an
+"expected amount" for it would be a figure nobody can justify — exactly what
+the control centre was built not to show.
+
+**Month arithmetic is done in months.** A subscription billed on the 31st is
+billed on the 28th in February and on the 31st **again** in March. `setMonth`
+gives 2 March, and a rule that drifts a day each cycle ends up expecting a
+charge in the wrong month and crying wolf when it does not come.
+
+**A price rise is surfaced, not absorbed.** A run of 9.99 followed by a run
+of 13.99 is still one subscription; the expected amount becomes the new
+price and the old one is kept, so the change can be named ("9.99 → 13.99")
+rather than merely flagged. A rise absorbed in silence is the commonest way
+a subscription costs more than anyone realises.
+
+**And a cancelled subscription stops being a problem.** Three silent periods
+and it reads as `ended` rather than `missed`. Deliberately generous at both
+ends: one or two missed charges is the moment the warning is useful — an
+expired card, a failed payment — and a list of real problems that never
+empties is a list nobody reads.
+
+**Deviation from the plan.** The roadmap put the logic in
+`_shared/recurrence.ts`, an Edge Function module. It is `recurrence.js`
+instead, a classic script shared by the browser and Node, because every part
+of this phase runs in the browser against data the app already holds. No
+cron, no function, no server work — and the same file the UI uses is the one
+the tests drive.
 
 ### Phase 7 progress
 
