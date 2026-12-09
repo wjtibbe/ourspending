@@ -134,12 +134,35 @@ const BUILTIN_CATEGORIES = [{
   label: "Other",
   icon: "📦"
 }];
-const CURRENCIES = ["EUR", "USD", "COP"];
-const SYMBOL = {
-  EUR: "€",
-  USD: "$",
-  COP: "COP"
+// The currency registry, loaded from the `currencies` table on startup (see
+// loadAll). The literals below are only what the first paint uses before that
+// query returns, and they match the seeded rows exactly -- so a slow network
+// shows the same three currencies rather than an empty picker.
+//
+// Everything that used to hard-code EUR/USD/COP now reads these: the picker,
+// the symbols, fmt() and ceilCur(). Adding a currency is a row in the table,
+// which is what Phase 1 promised.
+let CURRENCY_REGISTRY = [{
+  code: "EUR", name: "Euro", decimals: 2, round_up_to: 0.01, symbol: "\u20ac", sort_order: 10, active: true
+}, {
+  code: "USD", name: "US dollar", decimals: 2, round_up_to: 0.01, symbol: "$", sort_order: 20, active: true
+}, {
+  code: "COP", name: "Colombian peso", decimals: 0, round_up_to: 1, symbol: "COP", sort_order: 30, active: true
+}];
+let CURRENCIES = ["EUR", "USD", "COP"];
+const applyCurrencyRegistry = rows => {
+  if (!Array.isArray(rows) || !rows.length) return;
+  CURRENCY_REGISTRY = rows;
+  CURRENCIES = window.Accounts.currencyOptions(rows);
 };
+// Kept so the few places that render a bare symbol keep working; it is now
+// derived from the registry rather than being a second list to maintain.
+const SYMBOL = new Proxy({}, {
+  get: (_t, code) => {
+    const c = window.Accounts.currencyOf(String(code), CURRENCY_REGISTRY);
+    return (c && c.symbol) || String(code);
+  }
+});
 
 // ============================================================
 //  CONFIGURABLE PERSON/SHARED COLORS
@@ -181,18 +204,13 @@ const colorForKind = (kind, colors) => kind === "p0" ? colors.p0 : kind === "p1"
 const perEur = (cur, r) => cur === "EUR" ? 1 : cur === "USD" ? r.usdPerEur : r.copPerEur;
 const toEUR = (a, cur, r) => a / perEur(cur, r);
 const fromEUR = (a, cur, r) => a * perEur(cur, r);
-// Converted amounts always round UP: whole pesos for COP, whole cents for EUR/USD.
-const ceilCur = (v, cur) => cur === "COP" ? Math.ceil(v) : Math.ceil(v * 100) / 100;
-const fmt = (n, cur) => {
-  const v = n || 0;
-  if (cur === "COP") return "COP " + v.toLocaleString(numLocale(), {
-    maximumFractionDigits: 0
-  });
-  return SYMBOL[cur] + " " + v.toLocaleString(numLocale(), {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  });
-};
+// Converted amounts always round UP, to the currency's OWN precision -- whole
+// pesos for COP, whole cents for EUR/USD. That rule has not changed; where it
+// comes from has. Both now read the registry instead of branching on "COP",
+// so a new currency rounds and formats correctly with no code change.
+// tests/accounts.test.js pins the behaviour as identical for EUR/USD/COP.
+const ceilCur = (v, cur) => window.Accounts.ceilCur(v, cur, CURRENCY_REGISTRY);
+const fmt = (n, cur) => window.Accounts.formatMoney(n || 0, cur, CURRENCY_REGISTRY, numLocale());
 const todayStr = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -679,6 +697,8 @@ function Dashboard({
   const [expenses, setExpenses] = useState([]);
   const [budgets, setBudgets] = useState({});
   const [members, setMembers] = useState([]);
+  const [accounts, setAccounts] = useState([]);
+  const [cards, setCards] = useState([]);
   const [tab, setTab] = useState("overview");
   // Start in the user's saved preference so the UI never flashes EUR first.
   const [displayCur, setDisplayCur] = useState(() => CURRENCIES.includes(profile.preferred_currency) ? profile.preferred_currency : "EUR");
@@ -771,6 +791,24 @@ function Dashboard({
     }
     if (mem) setMembers(mem);
     else if (memErr) showToast(t("load_failed") + memErr.message);
+
+    // Currency registry, accounts and cards. Loaded SEPARATELY from the
+    // Promise.all above and with their errors swallowed on purpose: on a
+    // project where 20261209120000/20261209140000 have not been applied these
+    // tables do not exist, and PostgREST fails the whole request for an
+    // unknown relation. Folding them into the batch above would take the
+    // dashboard down with them. Same reasoning as householdTimezone
+    // server-side: a missing migration should cost a feature, not the app.
+    const [{
+      data: curs
+    }, {
+      data: accts
+    }, {
+      data: crds
+    }] = await Promise.all([db.from("currencies").select("*").eq("active", true), db.from("accounts").select("*").eq("household_id", hhId), db.from("account_cards").select("*")]);
+    applyCurrencyRegistry(curs);
+    setAccounts(accts || []);
+    setCards(crds || []);
   }, [hhId]);
   useEffect(() => {
     loadAll();
@@ -793,6 +831,20 @@ function Dashboard({
       schema: "public",
       table: "households",
       filter: `id=eq.${hhId}`
+    }, loadAll)
+    // accounts and account_cards. No filter on account_cards: it has no
+    // household_id of its own (its policy follows the account), and a
+    // filter on a column that does not exist would silently never match.
+    // RLS still keeps another household's rows out of the stream.
+    .on("postgres_changes", {
+      event: "*",
+      schema: "public",
+      table: "accounts",
+      filter: `household_id=eq.${hhId}`
+    }, loadAll).on("postgres_changes", {
+      event: "*",
+      schema: "public",
+      table: "account_cards"
     }, loadAll).subscribe();
     return () => db.removeChannel(ch);
   }, [hhId, loadAll]);
@@ -1163,6 +1215,8 @@ function Dashboard({
     themeMode: themeMode,
     onSetTheme: changeTheme,
     categories: categories,
+    accounts: accounts,
+    cards: cards,
     onReloadCategories: loadCategories,
     onSaveRates: saveRates,
     onSaveSource: saveSource,
@@ -2120,6 +2174,8 @@ function SettingsPage({
   themeMode,
   onSetTheme,
   categories,
+  accounts,
+  cards,
   onReloadCategories,
   onSaveRates,
   onSaveSource,
@@ -2322,6 +2378,20 @@ function SettingsPage({
   })) : /*#__PURE__*/React.createElement("div", {
     style: S.privacyNote
   }, t("no_household_yet")),
+  // ===== ACCOUNTS & CARDS =====
+  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_accounts")), /*#__PURE__*/React.createElement(AccountsSettings, {
+    hhId: hhId,
+    user: user,
+    members: members,
+    accounts: accounts || [],
+    cards: cards || [],
+    // Read straight off the module-level registry rather than threaded
+    // through App: loadAll() refreshes it in the same pass that sets
+    // accounts/cards, so by the time this renders it is already current.
+    currencies: CURRENCY_REGISTRY,
+    onChanged: onHouseholdChanged,
+    showToast: showToast
+  })),
   // ===== CATEGORIES =====
   // ===== WISE GMAIL IMPORT =====
   household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_email_import")), /*#__PURE__*/React.createElement(GmailImportSettings, {
@@ -2813,6 +2883,672 @@ function GmailDisconnectModal({
     disabled: busy,
     onClick: onCancel
   }, t("cancel"))));
+}
+
+// ---------- Settings -> Accounts & cards (Phase 1) ----------
+// The decisions -- validation, grouping, which accounts a card may settle to,
+// what "archive" means -- all live in accounts.js, so they are asserted by
+// tests/accounts.test.js without a browser. Everything below only renders
+// those answers and writes rows.
+//
+// `h` is React.createElement. The rest of this file was produced by Babel and
+// spells it out; these components are written by hand, and three levels of
+// nested createElement() calls are unreadable at that length.
+const h = React.createElement;
+
+const ACCOUNT_KIND_ICON = {
+  payment: "🏦",
+  credit_card: "💳",
+  ewallet: "📲",
+  cash: "💵"
+};
+
+// One message from the field -> code map accounts.js returns. Showing the
+// first problem keeps the modal short; the field order is the form's order,
+// so the message always points at something the user can see.
+const firstFieldError = (prefix, errors, order) => {
+  for (const f of order) {
+    if (errors[f]) return t(prefix + "_err_" + f + "_" + errors[f]);
+  }
+  return t("save_failed");
+};
+
+const ACCOUNT_FIELD_ORDER = ["label", "institution", "kind", "currency", "settles_to_account_id"];
+const CARD_FIELD_ORDER = ["label", "kind", "last4", "wallet_card_name"];
+
+// A chip row that fits a phone: wraps instead of squeezing, and the labels
+// come from i18n so "Shared" and the kinds translate.
+function ChipPicker({
+  options,
+  value,
+  onPick,
+  disabled
+}) {
+  return h("div", {
+    style: {
+      ...S.chipRow,
+      flexWrap: "wrap",
+      marginTop: 6
+    }
+  }, options.map(o => h("button", {
+    key: String(o.value),
+    type: "button",
+    disabled: disabled,
+    style: {
+      ...S.chip,
+      // S.chipOn sets borderColor while S.chip sets the `border` shorthand.
+      // React warns when a rerender swaps between the two forms for the same
+      // value, so keep writing the shorthand here.
+      ...(o.value === value ? {
+        ...S.chipOn,
+        border: "1px solid var(--green)"
+      } : {})
+    },
+    onClick: () => onPick(o.value)
+  }, o.label)));
+}
+
+function AccountsSettings({
+  hhId,
+  user,
+  members,
+  accounts,
+  cards,
+  currencies,
+  onChanged,
+  showToast
+}) {
+  const A = window.Accounts;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const [accountForm, setAccountForm] = useState(null);
+  const [cardForm, setCardForm] = useState(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const groups = A.groupAccounts(accounts);
+  const byId = {};
+  accounts.forEach(a => byId[a.id] = a);
+  const cardsOf = id => cards.filter(c => c.account_id === id).sort((x, y) => String(x.label || "").localeCompare(String(y.label || "")));
+  const owner = id => A.ownerLabel(id, members, t("owner_shared"));
+  const run = async (fn, okMsg) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await fn();
+      if (okMsg) showToast(okMsg);
+      setAccountForm(null);
+      setCardForm(null);
+      onChanged();
+    } catch (e) {
+      setErr(t("account_save_failed") + (e.message || String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // --- accounts ---
+  const saveAccount = form => run(async () => {
+    // The row is built in accounts.js, and validated as the row rather than
+    // as the form, so what the rules see is exactly what the database gets.
+    const row = A.accountRow(form, hhId);
+    const v = A.validateAccount({
+      ...row,
+      id: form.id
+    }, {
+      existingLabels: accounts.filter(a => a.id !== form.id).map(a => a.label),
+      currencies: currencies,
+      settlementIds: A.settlementOptions(accounts, form.id).map(a => a.id)
+    });
+    if (!v.ok) throw new Error(firstFieldError("acc", v.errors, ACCOUNT_FIELD_ORDER));
+    const {
+      error
+    } = form.id ? await db.from("accounts").update(row).eq("id", form.id) : await db.from("accounts").insert(row);
+    if (error) throw new Error(error.message);
+  }, t("account_saved"));
+
+  // Archiving is never a delete: expenses keep their account_id, so a past
+  // entry still resolves the name of the card it was paid with.
+  const setAccountActive = (acct, next) => run(async () => {
+    const {
+      error
+    } = await db.from("accounts").update(next ? A.restorePatch() : A.archivePatch()).eq("id", acct.id);
+    if (error) throw new Error(error.message);
+  }, next ? t("account_restored") : t("account_archived"));
+
+  // --- cards ---
+  const saveCard = form => run(async () => {
+    const siblings = cards.filter(c => c.account_id === form.account_id && c.id !== form.id);
+    const row = A.cardRow(form);
+    const v = A.validateCard(row, {
+      existingLabels: siblings.map(c => c.label),
+      // Project-wide, not per account: the database's unique index on
+      // lower(wallet_card_name) spans every household, because Phase 4 looks
+      // a Wallet event up by that name alone.
+      takenWalletNames: cards.filter(c => c.id !== form.id).map(c => c.wallet_card_name)
+    });
+    if (!v.ok) throw new Error(firstFieldError("card", v.errors, CARD_FIELD_ORDER));
+    const {
+      error
+    } = form.id ? await db.from("account_cards").update(row).eq("id", form.id) : await db.from("account_cards").insert(row);
+    if (error) throw new Error(error.message);
+  }, t("card_saved"));
+  const setCardActive = (card, next) => run(async () => {
+    const {
+      error
+    } = await db.from("account_cards").update(next ? A.restorePatch() : A.archivePatch()).eq("id", card.id);
+    if (error) throw new Error(error.message);
+  }, next ? t("card_restored") : t("card_archived"));
+
+  // --- form seeds ---
+  const newAccount = () => ({
+    id: null,
+    label: "",
+    institution: "",
+    kind: "payment",
+    currency: CURRENCIES[0] || "EUR",
+    owner_user_id: user.id,
+    settles_to_account_id: null,
+    active: true
+  });
+  const editAccount = a => ({
+    id: a.id,
+    label: a.label || "",
+    institution: a.institution || "",
+    kind: a.kind,
+    currency: a.currency,
+    owner_user_id: a.owner_user_id || null,
+    settles_to_account_id: a.settles_to_account_id || null,
+    active: a.active !== false
+  });
+  const newCard = acct => ({
+    id: null,
+    account_id: acct.id,
+    accountLabel: acct.label,
+    label: "",
+    kind: acct.kind === "credit_card" ? "credit" : "debit",
+    last4: "",
+    wallet_card_name: "",
+    owner_user_id: acct.owner_user_id || null,
+    active: true
+  });
+  const editCard = (c, acct) => ({
+    id: c.id,
+    account_id: c.account_id,
+    accountLabel: acct ? acct.label : "",
+    label: c.label || "",
+    kind: c.kind,
+    last4: c.last4 || "",
+    wallet_card_name: c.wallet_card_name || "",
+    owner_user_id: c.owner_user_id || null,
+    active: c.active !== false
+  });
+
+  // --- rendering ---
+  const cardRow = (c, acct) => h("div", {
+    key: c.id,
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      marginTop: 8,
+      paddingLeft: 4,
+      fontSize: 13,
+      opacity: c.active ? 1 : 0.5
+    }
+  }, h("span", {
+    style: {
+      fontSize: 15
+    }
+  }, "💳"), h("div", {
+    style: {
+      flex: 1,
+      minWidth: 0
+    }
+  }, h("div", {
+    style: {
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, c.label + (c.last4 ? " ·· " + c.last4 : "")), h("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)"
+    }
+  }, [t("card_kind_" + c.kind), owner(c.owner_user_id), c.active ? null : t("inactive")].filter(Boolean).join(" · "))), h("button", {
+    style: S.miniBtn,
+    disabled: busy,
+    // One account with two cards shows three buttons all reading "Edit".
+    // Name each one so a screen reader can tell them apart.
+    "aria-label": t("edit_card_named", {
+      name: c.label
+    }),
+    title: t("edit_card_named", {
+      name: c.label
+    }),
+    onClick: () => setCardForm(editCard(c, acct))
+  }, t("edit")));
+  const accountCard = a => {
+    const mine = cardsOf(a.id);
+    const settlesTo = a.settles_to_account_id ? byId[a.settles_to_account_id] : null;
+    return h("div", {
+      key: a.id,
+      style: {
+        ...S.provCard,
+        padding: 12,
+        opacity: a.active ? 1 : 0.6
+      }
+    }, h("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 10
+      }
+    }, h("span", {
+      style: {
+        fontSize: 20
+      }
+    }, ACCOUNT_KIND_ICON[a.kind] || "🏦"), h("div", {
+      style: {
+        flex: 1,
+        minWidth: 0
+      }
+    }, h("div", {
+      style: {
+        fontWeight: 600,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap"
+      }
+    }, a.label), h("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)"
+      }
+    }, [t("kind_" + a.kind), a.institution, a.currency, owner(a.owner_user_id), a.active ? null : t("inactive")].filter(Boolean).join(" · "))), h("button", {
+      style: S.miniBtn,
+      disabled: busy,
+      "aria-label": t("edit_account_named", {
+        name: a.label
+      }),
+      title: t("edit_account_named", {
+        name: a.label
+      }),
+      onClick: () => setAccountForm(editAccount(a))
+    }, t("edit"))), settlesTo && h("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        marginTop: 8
+      }
+    }, "↳ " + t("settles_to_summary", {
+      account: settlesTo.label
+    })), mine.map(c => cardRow(c, a)), a.active && h("button", {
+      style: {
+        ...S.miniBtn,
+        marginTop: 10
+      },
+      disabled: busy,
+      "aria-label": t("add_card_to", {
+        account: a.label
+      }),
+      title: t("add_card_to", {
+        account: a.label
+      }),
+      onClick: () => setCardForm(newCard(a))
+    }, "＋ " + t("add_card")));
+  };
+  return h("div", null, h("div", {
+    style: {
+      ...S.privacyNote,
+      marginTop: 6
+    }
+  }, t("accounts_hint")), err && h("div", {
+    style: S.errBox
+  }, err), !accounts.length && h("div", {
+    style: {
+      ...S.privacyNote,
+      marginTop: 12
+    }
+  }, t("no_accounts")), h("div", {
+    style: {
+      display: "flex",
+      flexDirection: "column",
+      gap: 10
+    }
+  }, groups.active.map(accountCard)), h("button", {
+    style: {
+      ...S.ghostBtn,
+      marginTop: 12
+    },
+    disabled: busy,
+    onClick: () => setAccountForm(newAccount())
+  }, "＋ " + t("add_account")), !!groups.archived.length && h("div", null, h("button", {
+    style: {
+      ...S.linkBtn,
+      marginTop: 14
+    },
+    onClick: () => setShowArchived(v => !v)
+  }, (showArchived ? "▾ " : "▸ ") + t("archived_accounts", {
+    count: groups.archived.length
+  })), showArchived && h("div", {
+    style: {
+      display: "flex",
+      flexDirection: "column",
+      gap: 10,
+      marginTop: 10
+    }
+  }, groups.archived.map(accountCard))), accountForm && h(AccountEditor, {
+    form: accountForm,
+    members: members,
+    accounts: accounts,
+    busy: busy,
+    onChange: setAccountForm,
+    onCancel: () => setAccountForm(null),
+    onSave: () => saveAccount(accountForm),
+    onArchive: () => setAccountActive(accountForm, false),
+    onRestore: () => setAccountActive(accountForm, true)
+  }), cardForm && h(CardEditor, {
+    form: cardForm,
+    members: members,
+    busy: busy,
+    onChange: setCardForm,
+    onCancel: () => setCardForm(null),
+    onSave: () => saveCard(cardForm),
+    onArchive: () => setCardActive(cardForm, false),
+    onRestore: () => setCardActive(cardForm, true)
+  }));
+}
+
+// ---------- Account edit modal ----------
+function AccountEditor({
+  form,
+  members,
+  accounts,
+  busy,
+  onChange,
+  onCancel,
+  onSave,
+  onArchive,
+  onRestore
+}) {
+  const A = window.Accounts;
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const set = (k, v) => onChange({
+    ...form,
+    [k]: v
+  });
+  const ownerOptions = [{
+    value: null,
+    label: t("owner_shared")
+  }].concat((members || []).map(m => ({
+    value: m.id,
+    label: m.display_name || "?"
+  })));
+  const settlement = A.settlementOptions(accounts, form.id);
+  return h("div", {
+    style: S.modalWrap,
+    onClick: onCancel
+  }, h("div", {
+    style: S.modalCard,
+    onClick: e => e.stopPropagation()
+  }, h("h2", {
+    style: {
+      ...S.pageTitle,
+      marginTop: 0
+    }
+  }, form.id ? t("edit_account") : t("add_account")), h("div", {
+    style: S.fieldLabel
+  }, t("account_label")), h("input", {
+    style: S.input,
+    value: form.label,
+    maxLength: 40,
+    placeholder: t("account_label_ph"),
+    onChange: e => set("label", e.target.value)
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("account_institution")), h("input", {
+    style: S.input,
+    value: form.institution,
+    maxLength: 60,
+    placeholder: t("account_institution_ph"),
+    onChange: e => set("institution", e.target.value)
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("account_kind")), h(ChipPicker, {
+    options: A.ACCOUNT_KINDS.map(k => ({
+      value: k,
+      label: (ACCOUNT_KIND_ICON[k] || "") + " " + t("kind_" + k)
+    })),
+    value: form.kind,
+    disabled: busy,
+    onPick: k => onChange({
+      ...form,
+      kind: k,
+      settles_to_account_id: k === "credit_card" ? form.settles_to_account_id : null
+    })
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("account_currency")), h(ChipPicker, {
+    options: CURRENCIES.map(c => ({
+      value: c,
+      label: c
+    })),
+    value: form.currency,
+    disabled: busy,
+    onPick: c => set("currency", c)
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("account_owner")), h(ChipPicker, {
+    options: ownerOptions,
+    value: form.owner_user_id || null,
+    disabled: busy,
+    onPick: v => set("owner_user_id", v)
+  }), h("div", {
+    style: S.privacyNote
+  }, t("account_owner_hint")), form.kind === "credit_card" && h(React.Fragment, null, h("div", {
+    style: S.fieldLabel
+  }, t("account_settles_to")), h("select", {
+    style: S.input,
+    value: form.settles_to_account_id || "",
+    onChange: e => set("settles_to_account_id", e.target.value || null)
+  }, [h("option", {
+    key: "",
+    value: ""
+  }, t("settles_none"))].concat(settlement.map(a => h("option", {
+    key: a.id,
+    value: a.id
+  }, a.label)))), h("div", {
+    style: S.privacyNote
+  }, t("account_settles_to_hint"))), h("button", {
+    style: {
+      ...S.primaryBtn,
+      opacity: busy ? 0.6 : 1
+    },
+    disabled: busy,
+    onClick: onSave
+  }, t("save")), h("button", {
+    style: S.ghostBtn,
+    disabled: busy,
+    onClick: onCancel
+  }, t("cancel")), form.id && h("div", null, h("div", {
+    style: S.privacyNote
+  }, t("account_archive_hint")), form.active ? confirmArchive ? h("div", {
+    style: {
+      ...S.namesRow,
+      marginTop: 10
+    }
+  }, h("span", {
+    style: {
+      flex: 1,
+      fontSize: 13
+    }
+  }, t("archive_confirm")), h("button", {
+    style: {
+      ...S.miniBtn,
+      ...S.miniDanger
+    },
+    disabled: busy,
+    onClick: onArchive
+  }, t("archive")), h("button", {
+    style: S.miniBtn,
+    disabled: busy,
+    onClick: () => setConfirmArchive(false)
+  }, t("cancel"))) : h("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 10
+    },
+    disabled: busy,
+    onClick: () => setConfirmArchive(true)
+  }, t("archive")) : h("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 10
+    },
+    disabled: busy,
+    onClick: onRestore
+  }, t("restore")))));
+}
+
+// ---------- Card edit modal ----------
+function CardEditor({
+  form,
+  members,
+  busy,
+  onChange,
+  onCancel,
+  onSave,
+  onArchive,
+  onRestore
+}) {
+  const A = window.Accounts;
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const set = (k, v) => onChange({
+    ...form,
+    [k]: v
+  });
+  const ownerOptions = [{
+    value: null,
+    label: t("owner_shared")
+  }].concat((members || []).map(m => ({
+    value: m.id,
+    label: m.display_name || "?"
+  })));
+  return h("div", {
+    style: S.modalWrap,
+    onClick: onCancel
+  }, h("div", {
+    style: S.modalCard,
+    onClick: e => e.stopPropagation()
+  }, h("h2", {
+    style: {
+      ...S.pageTitle,
+      marginTop: 0
+    }
+  }, form.id ? t("edit_card") : t("add_card")), h("div", {
+    style: S.modalMeta
+  }, t("card_on_account", {
+    account: form.accountLabel
+  })), h("div", {
+    style: S.fieldLabel
+  }, t("card_label")), h("input", {
+    style: S.input,
+    value: form.label,
+    maxLength: 40,
+    placeholder: t("card_label_ph"),
+    onChange: e => set("label", e.target.value)
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("card_kind")), h(ChipPicker, {
+    options: A.CARD_KINDS.map(k => ({
+      value: k,
+      label: t("card_kind_" + k)
+    })),
+    value: form.kind,
+    disabled: busy,
+    onPick: k => set("kind", k)
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("card_owner")), h(ChipPicker, {
+    options: ownerOptions,
+    value: form.owner_user_id || null,
+    disabled: busy,
+    onPick: v => set("owner_user_id", v)
+  }), h("div", {
+    style: S.fieldLabel
+  }, t("card_last4")), h("input", {
+    style: {
+      ...S.input,
+      width: 110,
+      textAlign: "center",
+      letterSpacing: 2
+    },
+    value: form.last4,
+    maxLength: 4,
+    inputMode: "numeric",
+    placeholder: "1234",
+    onChange: e => set("last4", e.target.value.replace(/[^0-9]/g, ""))
+  }), h("div", {
+    style: S.privacyNote
+  }, t("card_last4_hint")), h("div", {
+    style: S.fieldLabel
+  }, t("card_wallet_name")), h("input", {
+    style: S.input,
+    value: form.wallet_card_name,
+    maxLength: 60,
+    placeholder: t("card_wallet_name_ph"),
+    onChange: e => set("wallet_card_name", e.target.value)
+  }), h("div", {
+    style: S.privacyNote
+  }, t("card_wallet_name_hint")), h("button", {
+    style: {
+      ...S.primaryBtn,
+      opacity: busy ? 0.6 : 1
+    },
+    disabled: busy,
+    onClick: onSave
+  }, t("save")), h("button", {
+    style: S.ghostBtn,
+    disabled: busy,
+    onClick: onCancel
+  }, t("cancel")), form.id && h("div", null, h("div", {
+    style: S.privacyNote
+  }, t("card_archive_hint")), form.active ? confirmArchive ? h("div", {
+    style: {
+      ...S.namesRow,
+      marginTop: 10
+    }
+  }, h("span", {
+    style: {
+      flex: 1,
+      fontSize: 13
+    }
+  }, t("archive_confirm")), h("button", {
+    style: {
+      ...S.miniBtn,
+      ...S.miniDanger
+    },
+    disabled: busy,
+    onClick: onArchive
+  }, t("archive")), h("button", {
+    style: S.miniBtn,
+    disabled: busy,
+    onClick: () => setConfirmArchive(false)
+  }, t("cancel"))) : h("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 10
+    },
+    disabled: busy,
+    onClick: () => setConfirmArchive(true)
+  }, t("archive")) : h("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 10
+    },
+    disabled: busy,
+    onClick: onRestore
+  }, t("restore")))));
 }
 
 // ---------- Category settings ----------

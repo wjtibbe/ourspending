@@ -196,7 +196,7 @@ recognisable as a transfer rather than guessed at.
 
 **Files affected.** New migration; `import-core.ts` (accept and persist
 `payment_method_id`, read currencies from the table); `app.js` (Settings →
-Accounts, currency list); `i18n.js` (3 languages).
+Accounts, currency list); `i18n.js` (`en` and `es` — the only two that exist).
 
 **Acceptance criteria.**
 * Every existing expense has a `payment_method_id` after backfill; none is deleted or re-dated.
@@ -446,6 +446,7 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 0 | Code complete; 2 owner actions outstanding | 2026-12-08 | 1323 passed, 0 failed (+87 from migration replay) | See below |
 | 0 | **COMPLETE** | 2026-12-09 | 1237 passed, 0 failed | PRs #11–#14. All migrations applied, 6 functions deployed, hourly cron installed and `ready: true`. First scheduled run pending — not a blocker |
 | 1 | Schema + backfill done; UI pending | 2026-12-09 | **1278 passed, 0 failed** (+37 accounts backfill, +4 replay) | See "Phase 1 progress" |
+| 1 | **COMPLETE** | 2026-12-09 | **1402 passed, 0 failed** (+124 on the previous row) | `account_cards`, the currency/rate registry and the Settings → Accounts UI. New: `tests/i18n.test.js`. See "Phase 1 progress" |
 
 ### Phase 1 progress
 
@@ -454,7 +455,8 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 * `accounts` — one row per place money leaves from, with
   `settles_to_account_id` (a card names the account that pays it, which is
   what lets Phase 2 call a settlement a transfer rather than spend) and
-  `wallet_card_names text[]` for Phase 4's Apple Pay matching.
+  `wallet_card_names text[]` for Phase 4's Apple Pay matching — dropped
+  again by `20261209140000`, see below.
 * `currencies` — the registry. `expenses.currency` and
   `profiles.preferred_currency` are now foreign keys to it instead of
   hard-coded CHECKs, so adding KES is one INSERT. Seeded with EUR/USD/COP
@@ -468,26 +470,62 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
   account and land attributed, so the model does not start accumulating
   unattributed rows the day it ships.
 
-**A deliberate deviation from the plan above.** The roadmap proposed two
-tables, `financial_accounts` and `payment_methods`. This builds **one**,
-`accounts`, with `wallet_card_names` as an array. The household has four or
-five accounts; a second table buys a join, a second Settings screen and a
-second set of RLS policies, and the only things it was for — mapping a
-Wallet card name to an account, and one account holding several cards — a
-`text[]` does in one column. Splitting it later is mechanical. Per-card
-attributes (a card's own limit, its own last4, a cancelled card on a live
-account) are what this gives up; none is needed today.
+**Done — `20261209140000_account_cards_and_rates.sql`:**
+
+* `account_cards` — the instruments that draw on an account. One shared
+  current account carries one card per person, each with its own owner,
+  `last4` and Apple Pay name. `wallet_card_name` is unique **project-wide**
+  (a partial unique index on `lower(wallet_card_name)`), because Phase 4 looks
+  a Wallet event up by that name alone and two accounts claiming the same card
+  would make the mapping ambiguous.
+* `accounts.wallet_card_names text[]` is dropped: per-card rows replace it.
+* `household_rates(household_id, currency, per_eur)` — where the
+  `{usdPerEur, copPerEur}` pair will move. **Not yet wired up**: see "Carried
+  into Phase 2" below.
+* `currencies.symbol` and `currencies.sort_order`, so the picker and every
+  formatted amount are driven by the registry rather than by a `SYMBOL` map
+  and a `CURRENCIES` array in `app.js`.
+
+**An earlier deviation, now reversed.** `20261209120000` built **one** table,
+`accounts`, with `wallet_card_names` as an array, on the reasoning that a
+second table bought a join and a second Settings screen for no gain at this
+size. The requirement that followed — multiple cards on one underlying
+account, each belonging to a different person — is exactly the case a `text[]`
+cannot carry: an array holds names, not owners. `20261209140000` therefore
+adds `account_cards` and drops the array. The one-table version was never
+populated, so nothing had to be migrated out of it.
 
 **One non-additive step**, called out in the migration with its rollback:
 dropping the two hard-coded currency CHECKs in favour of the registry keys.
 Safe because the registry is seeded with exactly the three values those
 CHECKs allowed, so the swap only ever widens what is accepted.
 
-**Still to do in Phase 1:** the Settings → Accounts UI (`app.js`, `i18n.js`
-in three languages) so accounts can be created and edited without SQL. The
-backfill means nothing is broken without it — every expense is attributed —
-but the five real accounts (Wise, ABN AMRO, ICS Mastercard, Amex, and later
-Bancolombia) cannot be set up until it exists.
+**Done — the Settings → Accounts UI (`accounts.js`, `app.js`, `i18n.js`):**
+
+* `accounts.js` holds the decisions — validation, grouping, which accounts a
+  card may settle to, the rows each save writes, and what "archive" means —
+  as a classic script the browser loads and `tests/accounts.test.js`
+  `require`s. The React component only renders those answers.
+* Create, edit, archive and restore, for accounts and for cards. Archive is
+  `active = false` and nothing else; no screen can turn it into a delete, and
+  `tests/accounts.test.js` pins the patch's shape.
+* Owner per account *and* per card: shared, Willem or Steffie, so a shared
+  ABN AMRO account can carry one card each.
+* Currency per account, from the registry; settlement target for a credit
+  card; Apple Wallet name per card, lowercased on write.
+* Two languages, `en` and `es` — the plan above said three, which was wrong:
+  `i18n.js` has only ever had two. `tests/i18n.test.js` now holds them to the
+  same key set and resolves every key the app builds at runtime.
+
+**Carried into Phase 2 — a scoped judgement call.** The `{usdPerEur,
+copPerEur}` shape is woven through the money-writing path: it computes
+`amount_eur` on every expense write, in `app.js` and in `import-core.ts`.
+The registry now drives the currency picker, symbols, formatting and rounding,
+but **not** the rate lookup. `household_rates` exists and is empty, waiting to
+receive it. Until that move happens, adding a currency is one INSERT for
+everything except its exchange rate, which still needs the pair in
+`households`. Phase 2 touches that write path anyway, which is where this
+belongs.
 
 ### Phase 0 closure
 

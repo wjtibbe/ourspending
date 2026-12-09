@@ -14,6 +14,8 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/wise-templates.test.ts
     node --experimental-strip-types tests/transaction-time.test.ts
     node tests/expense-display.test.js
+    node tests/accounts.test.js
+    node tests/i18n.test.js
     node tests/sync-health.test.js
     node tests/retention-jobs.test.js
     node tests/migration-replay.test.js     # needs PostgreSQL — see below
@@ -324,6 +326,14 @@ was never committed); `groceries.sql` and `calendar.sql` were not idempotent;
 and `create_household()` calls `gen_random_bytes` under a `search_path` that
 cannot resolve it.
 
+It also checks both directions of the PostgREST column hazard against that
+live schema: every `select=` in `app.js` (the generalised regression test for
+the `budgets.id` defect) **and** every column the Accounts screen writes.
+`accounts.js` builds those rows in one place so this test can read their keys,
+confirm each is a real column, and confirm an insert supplies every mandatory
+one — a write has no `select=` for the first check to look at, and PostgREST
+rejects the whole request either way.
+
 `accounts-backfill.test.js` covers Phase 1. The backfill in
 `20261209120000` runs once, at migration time, against data that is already
 there, so replaying onto an empty database proves nothing about it. This test
@@ -334,7 +344,31 @@ are `notified` rather than `settled`, that a second application is a no-op,
 that a card can name the account that settles it but not one in another
 household, and that adding a currency is a single INSERT. The strongest
 assertion is a hash of every user-visible column of every row before and
-after: this migration must not move a cent or a date.
+after: this migration must not move a cent or a date. It then applies the
+migrations that come *after* it — `20261209140000`, which adds cards and
+per-household rates — onto that already-backfilled database, which is the
+order production will meet, and checks that nothing moved and that two cards
+on one account can belong to different people.
+
+`accounts.test.js` drives `accounts.js`, the pure half of the Settings →
+Accounts screen: validation, grouping, settlement candidates, and the rows the
+screen writes. The rule carrying the most weight is that an unknown currency
+produces `null`, never `1` — `app.js`'s old `perEur()` returned `copPerEur`
+for anything that was not EUR or USD, so a code it had never heard of was
+silently converted at the peso rate. It also pins what an archive is: a patch
+containing `active: false` and nothing else, so no screen can quietly turn it
+into a delete.
+
+`i18n.test.js` ties the dictionaries to the code that reads them. `t()` falls
+back to English and then to the raw key, so a missing Spanish string shows an
+English sentence and a typo'd key shows `acc_err_label_length` on screen —
+neither throws, so nothing else catches it. It asserts that every language has
+exactly the same key set, that every literal `t("…")` in the browser scripts
+resolves, and that every key the app *builds* at runtime resolves for every
+value the source can produce: the account and card kinds come from
+`accounts.js`'s own lists, and the error keys from the `errors.x = "y"`
+assignments inside `validateAccount`/`validateCard`. Adding a validation code
+without translating it fails here.
 
 `retention-jobs.test.js` reads SQL rather than running it, the same way
 `transaction-time.test.ts` asserts the hourly cron contract — there is no
