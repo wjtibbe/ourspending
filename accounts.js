@@ -248,6 +248,38 @@
     };
   }
 
+  // --- the engine's vocabulary, for the browser --------------------------
+  //
+  // These mirror _shared/reconciliation.ts. They are repeated here rather
+  // than imported because the browser cannot load a Deno module, and
+  // tests/reconciliation.test.ts asserts the two agree kind by kind -- so a
+  // change on one side that is not made on the other fails a test instead of
+  // quietly giving the app a different answer from the importer.
+
+  var TRANSFER_KINDS = ["transfer", "card_repayment", "atm_withdrawal"];
+  var MONEY_BACK_KINDS = ["refund", "cashback"];
+
+  /** Money moved between the household's own accounts: not spending. */
+  function isTransferEventKind(kind) {
+    return TRANSFER_KINDS.indexOf(String(kind)) >= 0;
+  }
+
+  /** Whether this movement gives money back rather than taking it. */
+  function reducesSpendingKind(kind, direction) {
+    if (isTransferEventKind(kind)) return false;
+    if (MONEY_BACK_KINDS.indexOf(String(kind)) >= 0) return true;
+    return direction === "in";
+  }
+
+  /**
+   * The signed amount for the ledger. Anything that gives money back is
+   * stored negative, so every total subtracts it with no special case.
+   */
+  function signedForKind(value, kind, direction) {
+    var magnitude = Math.abs(Number(value));
+    return reducesSpendingKind(kind, direction) ? -magnitude : magnitude;
+  }
+
   /**
    * Archiving is never a delete. The caller writes active=false; expenses
    * keep pointing at the row, so history still resolves its account name.
@@ -275,6 +307,10 @@
     validateCard: validateCard,
     accountRow: accountRow,
     cardRow: cardRow,
+    TRANSFER_KINDS: TRANSFER_KINDS,
+    isTransferEventKind: isTransferEventKind,
+    reducesSpendingKind: reducesSpendingKind,
+    signedForKind: signedForKind,
     archivePatch: archivePatch,
     restorePatch: restorePatch,
   };

@@ -22,6 +22,7 @@ import {
 } from "../supabase/functions/_shared/email-import-core.ts";
 import type { InboundMessage } from "../supabase/functions/_shared/inbound-types.ts";
 import type { Row } from "../supabase/functions/_shared/import-core.ts";
+import { reconcileTransaction } from "../supabase/functions/_shared/reconcile-import.ts";
 
 let pass = 0, fail = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -341,6 +342,87 @@ console.log("\n-- a cancellation nets the purchase out --");
     "the account was charged in EUR; only the merchant's side was KES");
 }
 
+console.log("\n-- multi-currency cashback --");
+{
+  FLAG = "1";
+  const db = seed();
+  const body = wrapped([
+    "# You\u2019ve received cashback for November.",
+    "Here's what we've paid you:",
+  ]) + "\n| * 0.82 EUR |\n| * 1.40 USD |\n| Your annualised cashback rates are: |\n" +
+    "| * EUR: 1.2% |\n| * USD: 2.0% |\n";
+  const r = await runImport(db, message(body), "cb1");
+  check("the message imports", r.outcome === "imported", JSON.stringify(r));
+  check("TWO ledger rows, one per currency", db.rows("expenses").length === 2,
+    "summing across currencies is nonsense and keeping one loses money");
+  const byCur = Object.fromEntries(db.rows("expenses").map((e) => [e.currency, e]));
+  check("each keeps its own original amount and currency",
+    Number(byCur.EUR.amount_orig) === -0.82 && Number(byCur.USD.amount_orig) === -1.4,
+    JSON.stringify(db.rows("expenses").map((e) => [e.currency, e.amount_orig])));
+  check("the USD one is converted at the household's USD rate, not EUR's",
+    Math.abs(Number(byCur.USD.amount_eur) + 1.4 / 1.08) < 0.01,
+    String(byCur.USD.amount_eur));
+  check("both are cashback events",
+    db.rows("transaction_events").every((e) => e.kind === "cashback") &&
+    db.rows("transaction_events").length === 2);
+  check("each event has its own id derived from the ledger row",
+    db.rows("transaction_events").map((e) => e.source_event_id).sort().join(",") ===
+      "cb1,cb1:1");
+
+  // The whole point of deriving the ids: a retry must reproduce them.
+  const again = await importClaimedMessage(db as never, {
+    rowId: "cb1", connectionId: "conn-1", userId: USER,
+    message: message(body), now: NOW,
+  });
+  check("a retry creates no third or fourth row",
+    db.rows("expenses").length === 2 && db.rows("transaction_events").length === 2,
+    JSON.stringify(again));
+}
+
+console.log("\n-- an outbound transfer asks rather than guessing --");
+{
+  FLAG = "1";
+  const db = seed();
+  const body = wrapped([
+    "# 880 GBP is now in Alex Example\u2019s account.",
+    "## Transfer details",
+    "Amount: 1,059.36 EUR Rate: 1 EUR = 0.8351 GBP Wise fee: 5.59 EUR Transfer Number: #2526528882",
+  ]);
+  const r = await runImport(db, message(body), "tr1");
+  check("it is held for review",
+    r.outcome === "skipped" && r.reason === "review:transfer_destination_unknown",
+    JSON.stringify(r));
+  check("no ledger row is created either way", db.rows("expenses").length === 0,
+    "calling it a transfer hides real money leaving; calling it spending " +
+    "counts a move between your own accounts as consumption");
+  check("the observation is kept, flagged",
+    db.rows("transaction_events").length === 1 &&
+    db.rows("transaction_events")[0].needs_review === true &&
+    db.rows("transaction_events")[0].review_reason === "transfer_destination_unknown");
+  check("the transfer number is stored for later matching",
+    db.rows("transaction_events")[0].external_ref === "2526528882");
+}
+
+console.log("\n-- a transfer to the household's OWN account is recognised --");
+{
+  FLAG = "1";
+  const db = seed();
+  db.store.accounts.push({
+    id: "acc-savings", household_id: HH, label: "Savings Pot", active: true,
+    kind: "payment", settles_to_account_id: null,
+  });
+  const body = wrapped([
+    "# 500 EUR is now in Savings Pot\u2019s account.",
+    "## Transfer details",
+    "Amount: 500.00 EUR Transfer Number: #777111",
+  ]);
+  const r = await runImport(db, message(body), "tr2");
+  check("it imports", r.outcome === "imported", JSON.stringify(r));
+  const row = db.rows("expenses")[0];
+  check("as a transfer, excluded from spend", row.is_transfer === true);
+  check("naming the account it went to", row.counterpart_account_id === "acc-savings");
+}
+
 console.log("\n-- repeated imports never duplicate --");
 {
   // The first line of defence is the LEDGER CLAIM, and it is the same on
@@ -421,6 +503,54 @@ console.log("\n-- a failed import can be retried safely --");
   check("and exactly one event, now linked",
     db.rows("transaction_events").length === 1 &&
     db.rows("transaction_events")[0].expense_id === db.rows("expenses")[0].id);
+}
+
+console.log("\n-- Apple Pay and Wise describing the SAME purchase --");
+{
+  // The headline promise of the whole engine: the phone sees it first, the
+  // bank confirms it later, and the household ends up with one expense.
+  FLAG = "1";
+  const db = seed();
+  db.store.account_cards = [{
+    id: "card-1", account_id: ACC, label: "Wise Card",
+    wallet_card_name: "wise card", active: true,
+  }];
+
+  // 1. The tap, as the webhook would record it.
+  const tap = await reconcileTransaction(db as never, {
+    userId: USER, householdId: HH, slot: 0,
+    rates: { usd: 1.08, cop: 4500 }, allowed: new Set(["groceries", "other"]),
+    now: NOW, timezone: "America/Bogota",
+  }, {
+    externalRef: null, occurredAt: "2026-12-08T10:00:00.000Z",
+    direction: "out", status: "completed", kind: "purchase",
+    amount: { value: 19.76, currency: "EUR" }, merchant: "Corner Shop",
+    categoryInput: { description: "Corner Shop" },
+  }, {
+    source: "apple_pay", sourceEventId: "tap-1", confidence: "observed",
+    kind: "purchase", accountId: ACC, cardId: "card-1",
+  }, { category: "groceries", source: "keyword", matched: "shop" });
+  check("the tap imports at 'observed'",
+    tap.status === "imported" && db.rows("expenses")[0].verification === "observed",
+    JSON.stringify(tap));
+
+  // 2. The Wise email for the same payment, an hour later.
+  const r = await runImport(db, message(wrapped([
+    "# You spent 71,362 COP at Corner Shop.",
+    "This used 19.76 EUR from your Wise account.",
+  ])), "w1");
+  check("the email imports", r.outcome === "imported", JSON.stringify(r));
+  check("there is still exactly ONE expense", db.rows("expenses").length === 1,
+    "the whole point: the phone saw it first, the bank confirmed it later");
+  check("and it has been upgraded to 'notified'",
+    db.rows("expenses")[0].verification === "notified");
+  check("both observations are kept, linked to it",
+    db.rows("transaction_events").length === 2 &&
+    db.rows("transaction_events").every(
+      (e) => e.expense_id === db.rows("expenses")[0].id),
+    "an event records what a source said; the ledger records the purchase");
+  check("the sources are distinct",
+    new Set(db.rows("transaction_events").map((e) => e.source)).size === 2);
 }
 
 FLAG = "";

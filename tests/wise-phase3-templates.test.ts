@@ -150,10 +150,32 @@ console.log("\n-- cashback --");
   const multi = wiseEmailParser.parse(msg(wrapped([
     "# You've received cashback for November.",
     "Here's what we've paid you:",
-  ]) + "\n| * 0.82 EUR |\n| * 1.40 USD |\n| Your annualised cashback rates are: |\n| * EUR: 1.2% |\n"));
-  check("several currencies in one mail is reported, not guessed at",
-    multi.ok === false && multi.detail === "cashback_multiple_currencies",
-    "summing across currencies is nonsense and picking one is arbitrary");
+  ]) + "\n| * 0.82 EUR |\n| * 1.40 USD |\n| Your annualised cashback rates are: |\n| * EUR: 1.2% |\n| * USD: 2.0% |\n"));
+  check("several currencies become several transactions",
+    multi.ok === true && (multi.additional ?? []).length === 1,
+    JSON.stringify(multi));
+  if (multi.ok) {
+    check("each keeps its OWN amount and currency",
+      multi.transaction.amount.value === 0.82 &&
+      multi.transaction.amount.currency === "EUR" &&
+      multi.additional![0].amount.value === 1.4 &&
+      multi.additional![0].amount.currency === "USD",
+      "summing across currencies is nonsense and converting restates them");
+    check("both are cashback",
+      multi.transaction.kind === "cashback" && multi.additional![0].kind === "cashback");
+    check("each records which currency it was paid in",
+      multi.transaction.sourceMetadata?.currency_paid === "EUR" &&
+      multi.additional![0].sourceMetadata?.currency_paid === "USD",
+      "so the pair is legible rather than looking like one payment twice");
+    check("the rate lines below are still not read as amounts",
+      (multi.additional ?? []).length === 1,
+      "'* EUR: 1.2%' and '* USD: 2.0%' sit right underneath");
+  }
+  check("a single currency carries no extras",
+    (() => {
+      const one = wiseEmailParser.parse(msg(body));
+      return one.ok === true && (one.additional ?? []).length === 0;
+    })());
 }
 
 console.log("\n-- the original card payment still parses --");
@@ -171,6 +193,34 @@ console.log("\n-- the original card payment still parses --");
       (out.transaction.kind ?? "purchase") === "purchase" &&
       classifyNormalized(out.transaction).action === "import",
       "this is the regression that would break the working importer");
+  }
+}
+
+console.log("\n-- outbound transfer --");
+{
+  const out = wiseEmailParser.parse(msg(wrapped([
+    "# 880 GBP is now in Alex Example\u2019s account.",
+    "Your money got there in just 3 seconds.",
+    "## Transfer details",
+    "Amount: 1,059.36 EUR Rate: 1 EUR = 0.8351 GBP Wise fee: 5.59 EUR Transfer Number: #2526528882",
+  ])));
+  check("it parses", out.ok === true, JSON.stringify(out));
+  if (out.ok) {
+    const t = out.transaction;
+    check("the amount is what left the account",
+      t.amount.value === 1059.36 && t.amount.currency === "EUR");
+    check("what arrived is kept as metadata",
+      t.merchantAmount?.value === 880 && t.merchantAmount?.currency === "GBP");
+    check("the recipient is read, apostrophe and all", t.merchant === "Alex Example");
+    check("it is a transfer, not consumption", t.kind === "transfer");
+    check("the transfer number becomes an external reference",
+      t.externalRef === "2526528882",
+      "the one Wise template that can be matched with no window and no tolerance");
+    check("the fee is recorded but not invented as a second transaction",
+      t.sourceMetadata?.wise_fee === "5.59 EUR",
+      "a row nobody can trace back to a sentence is worse than a note");
+    check("the legacy path refuses it rather than booking it as spend",
+      classifyNormalized(t).reason === "kind_needs_engine_transfer");
   }
 }
 

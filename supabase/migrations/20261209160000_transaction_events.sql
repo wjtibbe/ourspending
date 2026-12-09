@@ -393,7 +393,13 @@ create trigger expenses_record_manual_edits
 -- Reading "what still needs a decision" should not require the client to
 -- know the flag/time pairing. A view keeps that rule in one place and
 -- inherits the table's RLS.
-create or replace view public.transaction_review_queue
+-- Dropped and recreated rather than replaced. `create or replace view`
+-- refuses to drop or reorder a column, so once a LATER migration widens this
+-- view, re-running this file fails -- which is what the replay test's second
+-- pass does. Dropping first makes this statement idempotent against any
+-- future shape. Safe: a view holds no data, and it is recreated immediately.
+drop view if exists public.transaction_review_queue;
+create view public.transaction_review_queue
 with (security_invoker = true)
 as
   select e.id, e.household_id, e.source, e.confidence, e.kind,

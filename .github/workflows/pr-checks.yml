@@ -90,16 +90,21 @@ jobs:
 
       # Catches a broken import or a type error before it can reach a deploy.
       # These functions have no remote dependencies, so this needs no network.
-      - name: Type check active functions
+      #
+      # EVERY function directory, not a hand-kept list. inbound-email was left
+      # off the old list because it is not deployed, and it duly drifted into
+      # a type error nobody saw -- a file nobody checks is a file that breaks
+      # quietly. A glob cannot be forgotten when a function is added either.
+      - name: Type check every Edge Function
         run: |
           set -euo pipefail
-          deno check \
-            supabase/functions/gmail-sync/index.ts \
-            supabase/functions/gmail-oauth-start/index.ts \
-            supabase/functions/gmail-oauth-callback/index.ts \
-            supabase/functions/gmail-disconnect/index.ts \
-            supabase/functions/scan-receipt/index.ts \
-            supabase/functions/calendar-feed/index.ts
+          shopt -s nullglob
+          files=(supabase/functions/*/index.ts)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no Edge Functions found to check"; exit 1
+          fi
+          printf 'checking %s\n' "${files[@]}"
+          deno check "${files[@]}"
 
   migrations:
     name: Migration hygiene

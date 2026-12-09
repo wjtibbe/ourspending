@@ -14,6 +14,22 @@ const SUPABASE_URL = "https://cleeaaqyhmevacsfjawi.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNsZWVhYXF5aG1ldmFjc2ZqYXdpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODM1OTk4MjYsImV4cCI6MjA5OTE3NTgyNn0.iOVxSvzVrby5WJmlcnEne__l5mxpbC45MU2GtNJrYtc";
 const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
+// ---- Apple Pay webhook (Phase 4) ----
+// Derived from the project URL rather than written out again, so there is
+// one place a project reference can be wrong.
+const WEBHOOK_URL = SUPABASE_URL + "/functions/v1/apple-pay-webhook";
+// What the Shortcut should POST. Shown on the setup screen verbatim: Apple
+// documents no field contract for the Transaction trigger, so the parser
+// accepts several names for each field and this is the shape it reads best.
+const APPLE_PAY_BODY_EXAMPLE = [
+  "{",
+  '  "amount": "12.50",',
+  '  "currency": "EUR",',
+  '  "card": "Wise Card",',
+  '  "merchant": "Shortcut Input"',
+  "}"
+].join("\n");
+
 // ---- Inbound email import ----
 // The public half of each user's forwarding address. Not a secret: it is the
 // domain whose MX record points at the inbound provider. The per-user token is
@@ -699,6 +715,7 @@ function Dashboard({
   const [members, setMembers] = useState([]);
   const [accounts, setAccounts] = useState([]);
   const [cards, setCards] = useState([]);
+  const [rateMap, setRateMap] = useState({});
   const [tab, setTab] = useState("overview");
   // Start in the user's saved preference so the UI never flashes EUR first.
   const [displayCur, setDisplayCur] = useState(() => CURRENCIES.includes(profile.preferred_currency) ? profile.preferred_currency : "EUR");
@@ -805,10 +822,22 @@ function Dashboard({
       data: accts
     }, {
       data: crds
-    }] = await Promise.all([db.from("currencies").select("*").eq("active", true), db.from("accounts").select("*").eq("household_id", hhId), db.from("account_cards").select("*")]);
+    }, {
+      data: hrates
+    }] = await Promise.all([db.from("currencies").select("*").eq("active", true), db.from("accounts").select("*").eq("household_id", hhId), db.from("account_cards").select("*"), db.from("household_rates").select("currency, per_eur").eq("household_id", hhId)]);
     applyCurrencyRegistry(curs);
     setAccounts(accts || []);
     setCards(crds || []);
+    // The open-ended rate map. Used only where a NEW amount has to be
+    // converted (creating a transaction from the review queue); every
+    // existing expense keeps the rate_used it was written with, and nothing
+    // here recomputes one.
+    const map = {};
+    (hrates || []).forEach(r => {
+      const v = Number(r.per_eur);
+      if (isFinite(v) && v > 0) map[String(r.currency).toUpperCase()] = v;
+    });
+    setRateMap(map);
   }, [hhId]);
   useEffect(() => {
     loadAll();
@@ -1223,6 +1252,7 @@ function Dashboard({
     accounts: accounts,
     cards: cards,
     expenses: expenses,
+    rateMap: rateMap,
     onReloadCategories: loadCategories,
     onSaveRates: saveRates,
     onSaveSource: saveSource,
@@ -2216,6 +2246,7 @@ function SettingsPage({
   accounts,
   cards,
   expenses,
+  rateMap,
   onReloadCategories,
   onSaveRates,
   onSaveSource,
@@ -2424,10 +2455,18 @@ function SettingsPage({
     user: user,
     accounts: accounts || [],
     expenses: expenses || [],
+    rateMap: rateMap || {},
     onChanged: onHouseholdChanged,
     showToast: showToast
   }), /*#__PURE__*/React.createElement(ImportHealth, {
     hhId: hhId
+  })),
+  // ===== APPLE PAY =====
+  household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_apple_pay")), /*#__PURE__*/React.createElement(ApplePaySettings, {
+    user: user,
+    cards: cards || [],
+    accounts: accounts || [],
+    showToast: showToast
   })),
   // ===== ACCOUNTS & CARDS =====
   household && /*#__PURE__*/React.createElement(React.Fragment, null, section(t("sec_accounts")), /*#__PURE__*/React.createElement(AccountsSettings, {
@@ -2936,6 +2975,347 @@ function GmailDisconnectModal({
   }, t("cancel"))));
 }
 
+// ---------- Settings -> Apple Pay (Phase 4) ----------
+//
+// The setup is done on a phone, by a person, in another app. This screen
+// therefore has one job beyond issuing the token: make the five Shortcuts
+// steps readable on the device that has to perform them, and make it
+// obvious when a step was missed.
+//
+// The token is shown EXACTLY ONCE, by the call that mints it. There is no
+// way to read it back — only its SHA-256 is stored — so the screen keeps it
+// in component state until the person leaves, and says so plainly rather
+// than letting them discover it later.
+
+const APPLE_PAY_STATE_ICON = {
+  healthy: "✅",
+  never_used: "⏳",
+  failing: "⚠️",
+  quiet: "💤",
+  disabled: "⏸️"
+};
+
+function ApplePaySettings({
+  user,
+  cards,
+  accounts,
+  showToast
+}) {
+  const [health, setHealth] = useState(null);
+  const [token, setToken] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const [testResult, setTestResult] = useState(null);
+  const load = useCallback(async () => {
+    // Swallowed like every other post-migration read: on a project where
+    // 20261209200000 has not been applied this relation does not exist, and
+    // PostgREST fails the whole request.
+    const {
+      data
+    } = await db.from("apple_pay_health").select("*").eq("user_id", user.id);
+    setHealth(data && data.length ? data[0] : null);
+  }, [user.id]);
+  useEffect(() => {
+    load();
+  }, [load]);
+  const issue = async rotate => {
+    setBusy(true);
+    setErr(null);
+    setTestResult(null);
+    const {
+      data,
+      error
+    } = await db.rpc("issue_apple_pay_token", {
+      p_rotate: !!rotate
+    });
+    setBusy(false);
+    setConfirmRotate(false);
+    if (error) {
+      setErr(error.message.includes("already_issued") ? t("ap_already_issued") : t("ap_issue_failed") + error.message);
+      return;
+    }
+    setToken(String(data));
+    showToast(rotate ? t("ap_rotated") : t("ap_issued"));
+    load();
+  };
+  const setEnabled = async enabled => {
+    setBusy(true);
+    const {
+      error
+    } = await db.rpc("set_apple_pay_enabled", {
+      p_enabled: enabled
+    });
+    setBusy(false);
+    if (error) {
+      setErr(t("ap_issue_failed") + error.message);
+      return;
+    }
+    showToast(enabled ? t("ap_enabled") : t("ap_disabled"));
+    load();
+  };
+
+  // A connection test proves the token and the URL work without writing
+  // anything. Setting a Shortcut up is fiddly, and finding out it is wrong
+  // while standing in a shop is the worst possible moment.
+  const runTest = async () => {
+    if (!token) {
+      setTestResult({
+        ok: false,
+        msg: t("ap_test_needs_token")
+      });
+      return;
+    }
+    setBusy(true);
+    setTestResult(null);
+    try {
+      const res = await fetch(WEBHOOK_URL, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + token
+        },
+        body: JSON.stringify({
+          test: true
+        })
+      });
+      const body = await res.json().catch(() => ({}));
+      setTestResult(res.ok ? {
+        ok: true,
+        msg: t("ap_test_ok")
+      } : {
+        ok: false,
+        msg: t("ap_test_failed") + (body.error || res.status)
+      });
+    } catch (e) {
+      setTestResult({
+        ok: false,
+        msg: t("ap_test_failed") + (e.message || String(e))
+      });
+    }
+    setBusy(false);
+    load();
+  };
+
+  // Which Wallet names are configured. This is the mapping from a tap to an
+  // account, and a card with no Wallet name set is the single most likely
+  // reason a payment arrives and cannot be attributed -- so it is shown
+  // here, next to the setup, rather than only on the Accounts screen.
+  const accountById = {};
+  (accounts || []).forEach(a => accountById[a.id] = a);
+  const mapped = (cards || []).filter(c => c.wallet_card_name && c.active !== false);
+  const unmapped = (cards || []).filter(c => !c.wallet_card_name && c.active !== false);
+  const state = health ? health.state : null;
+  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("ap_hint")), err && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, err),
+  // ---- status ----
+  health && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.namesRow,
+      marginTop: 12
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 18
+    }
+  }, APPLE_PAY_STATE_ICON[state] || "❓"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 0
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontWeight: 600
+    }
+  }, t("ap_state_" + state)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)"
+    }
+  }, [health.token_hint ? t("ap_token_hint", {
+    hint: health.token_hint
+  }) : null, health.last_event_at ? t("ap_last_event") + timeAgo(health.last_event_at) : null, Number(health.events_total) > 0 ? t("ap_events_total", {
+    count: health.events_total
+  }) : null].filter(Boolean).join(" · "))), /*#__PURE__*/React.createElement("button", {
+    style: S.miniBtn,
+    disabled: busy,
+    onClick: () => setEnabled(!health.enabled)
+  }, health.enabled ? t("ap_disable") : t("ap_enable"))), health && health.last_error && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, t("ap_last_error") + health.last_error),
+  // ---- the token ----
+  !health && /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.primaryBtn,
+      opacity: busy ? 0.6 : 1
+    },
+    disabled: busy,
+    onClick: () => issue(false)
+  }, t("ap_create")), token && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.okBox,
+      marginTop: 12
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontWeight: 600,
+      marginBottom: 6
+    }
+  }, t("ap_token_once")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontFamily: "ui-monospace, monospace",
+      fontSize: 11,
+      wordBreak: "break-all",
+      background: "var(--card)",
+      border: "1px solid var(--line)",
+      borderRadius: 8,
+      padding: 8
+    }
+  }, token), /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 8
+    },
+    onClick: () => navigator.clipboard.writeText(token).then(() => showToast(t("copied")), () => setErr(t("copy_failed")))
+  }, t("copy"))),
+  // ---- setup steps ----
+  health && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("ap_steps_title")), /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("ap_steps_intro")), [1, 2, 3, 4, 5].map(n => /*#__PURE__*/React.createElement("div", {
+    key: n,
+    style: {
+      display: "flex",
+      gap: 10,
+      marginTop: 10,
+      alignItems: "flex-start"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      ...S.chip,
+      border: "1px solid var(--line)",
+      minWidth: 24,
+      textAlign: "center",
+      padding: "2px 8px",
+      fontWeight: 700
+    }
+  }, n), /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1,
+      fontSize: 13,
+      lineHeight: 1.5
+    }
+  }, t("ap_step_" + n)))),
+  // The URL and the body shape, both copyable: typing either by hand on a
+  // phone is where setup goes wrong.
+  /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("ap_url_label")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontFamily: "ui-monospace, monospace",
+      fontSize: 11,
+      wordBreak: "break-all",
+      background: "var(--card)",
+      border: "1px solid var(--line)",
+      borderRadius: 8,
+      padding: 8
+    }
+  }, WEBHOOK_URL), /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 6
+    },
+    onClick: () => navigator.clipboard.writeText(WEBHOOK_URL).then(() => showToast(t("copied")), () => setErr(t("copy_failed")))
+  }, t("copy")), /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("ap_body_label")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontFamily: "ui-monospace, monospace",
+      fontSize: 11,
+      whiteSpace: "pre-wrap",
+      background: "var(--card)",
+      border: "1px solid var(--line)",
+      borderRadius: 8,
+      padding: 8
+    }
+  }, APPLE_PAY_BODY_EXAMPLE), /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("ap_body_hint")),
+  // ---- connection test ----
+  /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.ghostBtn,
+      opacity: busy ? 0.6 : 1
+    },
+    disabled: busy,
+    onClick: runTest
+  }, t("ap_test")), testResult && /*#__PURE__*/React.createElement("div", {
+    style: testResult.ok ? S.okBox : S.errBox
+  }, testResult.msg),
+  // ---- card mapping ----
+  /*#__PURE__*/React.createElement("div", {
+    style: S.fieldLabel
+  }, t("ap_cards_title")), mapped.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: S.errBox
+  }, t("ap_no_cards_mapped")), mapped.map(c => /*#__PURE__*/React.createElement("div", {
+    key: c.id,
+    style: {
+      ...S.namesRow,
+      marginTop: 6,
+      fontSize: 13
+    }
+  }, /*#__PURE__*/React.createElement("span", null, "💳"), /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1,
+      minWidth: 0
+    }
+  }, c.wallet_card_name), /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, accountById[c.account_id] ? accountById[c.account_id].label : "?"))), unmapped.length > 0 && /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("ap_unmapped_cards", {
+    count: unmapped.length
+  })),
+  // ---- rotate / revoke ----
+  /*#__PURE__*/React.createElement("div", {
+    style: S.privacyNote
+  }, t("ap_rotate_hint")), confirmRotate ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...S.namesRow,
+      marginTop: 8
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1,
+      fontSize: 13
+    }
+  }, t("ap_rotate_confirm")), /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.miniBtn,
+      ...S.miniDanger
+    },
+    disabled: busy,
+    onClick: () => issue(true)
+  }, t("ap_rotate")), /*#__PURE__*/React.createElement("button", {
+    style: S.miniBtn,
+    disabled: busy,
+    onClick: () => setConfirmRotate(false)
+  }, t("cancel"))) : /*#__PURE__*/React.createElement("button", {
+    style: {
+      ...S.miniBtn,
+      marginTop: 8
+    },
+    disabled: busy,
+    onClick: () => setConfirmRotate(true)
+  }, t("ap_rotate"))));
+}
+
 // ---------- Settings -> Imports: the review queue and import health ----------
 //
 // Phase 3. Two lists, both deliberately small.
@@ -2967,6 +3347,7 @@ function ReviewQueue({
   user,
   accounts,
   expenses,
+  rateMap,
   onChanged,
   showToast
 }) {
@@ -3044,6 +3425,80 @@ function ReviewQueue({
   const dismiss = row => resolve(row, {
     review_reason: null
   }, t("review_dismissed"));
+
+  // "Create it as its own transaction": the event becomes a ledger row of
+  // its own, using the amount and currency the source actually stated.
+  //
+  // DUPLICATE PREVENTION, in three parts:
+  //   1. the button is only offered while the event has no expense;
+  //   2. the event is CLAIMED first, with a filter that only matches a row
+  //      still waiting -- if someone else (or a second tap) got there first,
+  //      the update touches nothing and this stops before creating anything;
+  //   3. the expense is created only after that claim succeeded.
+  // Which is also why the claim comes first: an expense created before the
+  // claim could be orphaned by losing the race, and an orphaned expense is
+  // money on the ledger nobody can trace.
+  const createFrom = async row => {
+    const cur = String(row.amount_currency || "").toUpperCase();
+    const rate = window.Accounts.perEur(cur, rateMap || {});
+    if (rate === null) {
+      // Never convert at a rate the household does not hold.
+      setErr(t("review_needs_rate", { currency: cur }));
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    try {
+      const claimed = await db.from("transaction_events").update({
+        needs_review: false,
+        review_reason: null,
+        reviewed_at: new Date().toISOString(),
+        reviewed_by: user.id
+      }).eq("id", row.id).eq("needs_review", true).is("expense_id", null).select("id");
+      if (claimed.error) throw new Error(claimed.error.message);
+      if (!claimed.data || !claimed.data.length) {
+        // Someone else resolved it between the list loading and this tap.
+        setBusy(false);
+        setOpen(null);
+        showToast(t("review_already_done"));
+        load();
+        return;
+      }
+
+      const signed = window.Accounts.signedForKind(Number(row.amount_value), row.kind, row.direction || "out");
+      const ins = await db.from("expenses").insert({
+        household_id: hhId,
+        amount_orig: signed,
+        currency: cur,
+        amount_eur: Math.round(signed / rate * 100) / 100,
+        rate_used: rate,
+        kind: "shared",
+        payer: 0,
+        category: "other",
+        note: String(row.merchant_raw || t("review_manual_note")).slice(0, 60),
+        spent_on: String(row.occurred_at || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+        created_by: user.id,
+        account_id: row.account_id || null,
+        occurred_at: row.occurred_at || null,
+        verification: "manual",
+        is_transfer: window.Accounts.isTransferEventKind(row.kind)
+      }).select("id");
+      if (ins.error) throw new Error(ins.error.message);
+      const expenseId = ins.data && ins.data[0] && ins.data[0].id;
+      await db.from("transaction_events").update({
+        expense_id: expenseId,
+        match_method: "manual_link"
+      }).eq("id", row.id);
+      setBusy(false);
+      setOpen(null);
+      showToast(t("review_created"));
+      load();
+      if (onChanged) onChanged();
+    } catch (e) {
+      setBusy(false);
+      setErr(t("review_failed") + (e.message || String(e)));
+    }
+  };
   if (!rows.length) {
     return /*#__PURE__*/React.createElement("div", {
       style: S.privacyNote
@@ -3105,6 +3560,7 @@ function ReviewQueue({
     busy: busy,
     onLink: id => linkTo(open, id),
     onDismiss: () => dismiss(open),
+    onCreate: () => createFrom(open),
     onCancel: () => setOpen(null),
     describe: line
   }));
@@ -3116,6 +3572,7 @@ function ReviewModal({
   busy,
   onLink,
   onDismiss,
+  onCreate,
   onCancel,
   describe
 }) {
@@ -3166,17 +3623,25 @@ function ReviewModal({
     disabled: busy,
     onClick: onDismiss
   }, t("review_different"))) :
-  // No candidate to offer: the only honest action here is to acknowledge
-  // it. Creating an expense from an event whose amount could not be
-  // trusted is exactly what the queue exists to prevent.
-  /*#__PURE__*/React.createElement("button", {
+  // No candidate to offer. Two honest actions: enter it as its own
+  // transaction, or acknowledge it and move on. Creating it is offered
+  // only where the amount is usable -- a reversal states the shop's
+  // amount, not the account's, so there is nothing trustworthy to enter.
+  /*#__PURE__*/React.createElement(React.Fragment, null, row.review_reason !== "reversal_target_not_found" && /*#__PURE__*/React.createElement("button", {
     style: {
       ...S.primaryBtn,
       opacity: busy ? 0.6 : 1
     },
     disabled: busy,
+    onClick: onCreate
+  }, t("review_create")), /*#__PURE__*/React.createElement("button", {
+    style: row.review_reason === "reversal_target_not_found" ? {
+      ...S.primaryBtn,
+      opacity: busy ? 0.6 : 1
+    } : S.ghostBtn,
+    disabled: busy,
     onClick: onDismiss
-  }, t("review_acknowledge")), /*#__PURE__*/React.createElement("button", {
+  }, t("review_acknowledge"))), /*#__PURE__*/React.createElement("button", {
     style: S.ghostBtn,
     disabled: busy,
     onClick: onCancel
@@ -3224,7 +3689,10 @@ function ImportHealth({
       minWidth: 0,
       fontSize: 13
     }
-  }, t("detail_" + r.detail) === "detail_" + r.detail ? r.detail : t("detail_" + r.detail)), /*#__PURE__*/React.createElement("span", {
+    // A detail of "-" means the message simply worked and carries no
+    // explanation; showing a bare dash in a list of outcomes reads like
+    // something is missing.
+  }, r.detail === "-" ? t("detail_ok") : t("detail_" + r.detail) === "detail_" + r.detail ? r.detail : t("detail_" + r.detail)), /*#__PURE__*/React.createElement("span", {
     style: {
       fontSize: 13,
       fontWeight: 600

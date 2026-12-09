@@ -407,7 +407,14 @@ console.log("\n-- Phase 3: rate pairs are data, not code --");
   // applied once more, which is also the idempotence check.
   run(`update public.households set usd_per_eur = 1.08, cop_per_eur = 4542.3
         where id = '${HH1}'`);
-  psql(["-q", "-f", path.join(MIGRATIONS, "20261209180000_reversals_and_rates.sql")]);
+  // Re-applying ONE migration out of order is not what production does, and
+  // it shows: 20261209180000 drops and recreates the review_reason CHECK, so
+  // running it after 20261209200000 narrows the vocabulary again. Every
+  // migration from here on is replayed in order, exactly as a real run would.
+  const replayFrom = (first) =>
+    fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql") && f >= first).sort()
+      .forEach((f) => psql(["-q", "-f", path.join(MIGRATIONS, f)]));
+  replayFrom("20261209180000_reversals_and_rates.sql");
 
   check("the legacy pair was seeded into household_rates",
     scalar(`select count(*) from public.household_rates
@@ -434,7 +441,7 @@ console.log("\n-- Phase 3: rate pairs are data, not code --");
       // by nothing, so it must not be copied into the registry.
       run(`insert into public.households (id, name, invite_code, usd_per_eur, cop_per_eur)
            values ('33333333-3333-3333-3333-333333333333', 'No Rates', 'norate99', 0, 4600)`);
-      psql(["-q", "-f", path.join(MIGRATIONS, "20261209180000_reversals_and_rates.sql")]);
+      replayFrom("20261209180000_reversals_and_rates.sql");
       const usd = scalar(`select count(*) from public.household_rates
                            where household_id='33333333-3333-3333-3333-333333333333'
                              and currency='USD'`);
@@ -449,7 +456,7 @@ console.log("\n-- Phase 3: rate pairs are data, not code --");
     (() => {
       run(`update public.household_rates set per_eur = 1.5
             where household_id='${HH1}' and currency='USD'`);
-      psql(["-q", "-f", path.join(MIGRATIONS, "20261209180000_reversals_and_rates.sql")]);
+      replayFrom("20261209180000_reversals_and_rates.sql");
       const after = scalar(`select per_eur::text from public.household_rates
                              where household_id='${HH1}' and currency='USD'`);
       run(`update public.household_rates set per_eur = 1.08
@@ -513,6 +520,158 @@ console.log("\n-- Phase 3: import health is actionable --");
   check("anon cannot read it",
     scalar(`select count(*) from information_schema.role_table_grants
              where table_name='import_health' and grantee='anon'`) === "0");
+}
+
+console.log("\n-- Phase 4: Apple Pay credentials --");
+{
+  // auth.uid() reads the JWT claim, so a "session" here is one psql session
+  // with that claim set. That is also how the function behaves in production.
+  // psql prints one line per statement, so the leading `set` contributes a
+  // "SET" line of its own. The answer is the LAST non-empty line.
+  const asUser = (uid, sql) => {
+    const out = psql(["-tAc", `set request.jwt.claim.sub = '${uid}'; ${sql}`])
+      .split("\n").map((l) => l.trim()).filter(Boolean);
+    return out.length ? out[out.length - 1] : "";
+  };
+
+  const t1 = asUser(U1, "select public.issue_apple_pay_token()");
+  check("a token is issued", /^[0-9a-f]{64}$/.test(t1),
+    "32 bytes of pgcrypto CSPRNG, hex -- not a uuid");
+  check("the PLAINTEXT token is not stored anywhere",
+    scalar(`select count(*) from public.apple_pay_connections
+             where token_sha256 = '${t1}'`) === "0",
+    "a leak of this table must not hand anyone a working credential");
+  check("only its digest is",
+    scalar(`select count(*) from public.apple_pay_connections
+             where token_sha256 = encode(extensions.digest('${t1}', 'sha256'), 'hex')`) === "1");
+  check("a hint is stored so two devices can be told apart",
+    scalar(`select token_hint from public.apple_pay_connections
+             where user_id = '${U1}'`) === t1.slice(0, 6));
+
+  check("asking again without rotating is refused rather than minting a second",
+    (() => {
+      try {
+        asUser(U1, "select public.issue_apple_pay_token()");
+        return false;
+      } catch (e) {
+        return String(e.stderr || e.message).includes("already_issued");
+      }
+    })(),
+    "the token cannot be shown again, so silently issuing another that also " +
+    "works would leave two live credentials");
+
+  const t2 = asUser(U1, "select public.issue_apple_pay_token(true)");
+  check("rotating issues a different token", t2 !== t1 && /^[0-9a-f]{64}$/.test(t2));
+  check("and the OLD one stops working in the same statement",
+    scalar(`select count(*) from public.apple_pay_connections
+             where token_sha256 = encode(extensions.digest('${t1}', 'sha256'), 'hex')`) === "0",
+    "a lost phone must not leave a second working credential behind");
+  check("there is still exactly one connection for that person",
+    scalar(`select count(*) from public.apple_pay_connections
+             where user_id = '${U1}'`) === "1");
+
+  const t3 = asUser(U2, "select public.issue_apple_pay_token()");
+  check("the partner gets their own, different token", t3 !== t2);
+  check("two connections now exist",
+    scalar("select count(*) from public.apple_pay_connections") === "2");
+
+  // Revocation is per person. This is the whole point of a row each.
+  asUser(U1, "select public.set_apple_pay_enabled(false)");
+  check("one person can disable their own",
+    scalar(`select enabled::text from public.apple_pay_connections
+             where user_id = '${U1}'`) === "false");
+  check("without touching their partner's",
+    scalar(`select enabled::text from public.apple_pay_connections
+             where user_id = '${U2}'`) === "true",
+    "the household shares a ledger; it does not share credentials");
+  asUser(U1, "select public.set_apple_pay_enabled(true)");
+
+  check("an unauthenticated caller gets nothing",
+    (() => {
+      try {
+        psql(["-tAc", "reset request.jwt.claim.sub; select public.issue_apple_pay_token()"]);
+        return false;
+      } catch (e) {
+        return String(e.stderr || e.message).includes("not_authenticated");
+      }
+    })());
+
+  check("RLS is on", scalar(`select relrowsecurity::text from pg_class
+                              where relname='apple_pay_connections'`) === "true");
+  check("a person sees ONLY their own connection",
+    (() => {
+      run(`grant select on public.apple_pay_connections to authenticated`);
+      const out = psql(["-tAc",
+        `set request.jwt.claim.sub = '${U1}'; set role authenticated;
+         select count(*) from public.apple_pay_connections; reset role;`])
+        .split("\n").map((l) => l.trim()).filter(Boolean);
+      // ... SET, SET, <count>, RESET
+      return out.includes("1");
+    })(),
+    "two rows exist; a person must see one");
+  check("there is NO insert policy, so a client cannot choose its own token",
+    scalar(`select count(*) from pg_policy p join pg_class c on c.oid=p.polrelid
+             where c.relname='apple_pay_connections' and p.polcmd = 'a'`) === "0",
+    "rows are only ever created by the SECURITY DEFINER function");
+  check("anon has no grant at all",
+    scalar(`select count(*) from information_schema.role_table_grants
+             where table_name='apple_pay_connections' and grantee='anon'`) === "0");
+  check("and cannot execute the issuing function",
+    scalar(`select has_function_privilege('anon',
+             'public.issue_apple_pay_token(boolean)', 'execute')::text`) === "false");
+  check("a short digest is refused by the constraint",
+    (expectFail(`insert into public.apple_pay_connections (user_id, token_sha256, token_hint)
+                 values ('${U1}', 'abc', 'abc')`) || "").includes("apple_pay_token_sha_len"));
+}
+
+console.log("\n-- Phase 4: the health view --");
+{
+  const asUser = (uid, sql) => {
+    const out = psql(["-tAc", `set request.jwt.claim.sub = '${uid}'; ${sql}`])
+      .split("\n").map((l) => l.trim()).filter(Boolean);
+    return out.length ? out[out.length - 1] : "";
+  };
+  check("a brand-new connection reads as never_used",
+    asUser(U2, "select state from public.apple_pay_health") === "never_used",
+    "a token nobody ever used looks identical to a healthy one unless named");
+  run(`update public.apple_pay_connections set last_event_at = now()
+        where user_id = '${U2}'`);
+  check("one event makes it healthy",
+    asUser(U2, "select state from public.apple_pay_health") === "healthy");
+  run(`update public.apple_pay_connections set failure_count = 3
+        where user_id = '${U2}'`);
+  check("a failing device is reported as failing",
+    asUser(U2, "select state from public.apple_pay_health") === "failing");
+  run(`update public.apple_pay_connections set failure_count = 0,
+         last_event_at = now() - interval '60 days' where user_id = '${U2}'`);
+  check("a long-silent one reads as quiet",
+    asUser(U2, "select state from public.apple_pay_health") === "quiet");
+  run(`update public.apple_pay_connections set enabled = false where user_id = '${U2}'`);
+  check("a disabled one says so above everything else",
+    asUser(U2, "select state from public.apple_pay_health") === "disabled");
+  check("the view shows only the caller's own row",
+    asUser(U2, "select count(*) from public.apple_pay_health") === "1",
+    "a person sees their own credential's health and never their partner's");
+  check("anon cannot read it",
+    scalar(`select count(*) from information_schema.role_table_grants
+             where table_name='apple_pay_health' and grantee='anon'`) === "0");
+}
+
+console.log("\n-- Phase 4: the review queue carries direction --");
+{
+  check("direction is in the view",
+    scalar(`select count(*) from information_schema.columns
+             where table_name='transaction_review_queue' and column_name='direction'`) === "1",
+    "the sign of a row created from a held event depends on it");
+  check("so does the card",
+    scalar(`select count(*) from information_schema.columns
+             where table_name='transaction_review_queue' and column_name='card_id'`) === "1");
+  check("'transfer_destination_unknown' is an accepted review reason",
+    expectFail(insertEvent({ source: `'wise_email'`, source_event_id: `'tr-1'`,
+                             kind: `'transfer'`, direction: `'out'`,
+                             needs_review: "true",
+                             review_reason: `'transfer_destination_unknown'` })) === null,
+    "a transfer naming a recipient the household has no account for");
 }
 
 console.log("\n-- existing financial data is untouched --");

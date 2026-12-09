@@ -293,7 +293,7 @@ export function buildReconciledExpense(
 
   out.is_transfer = isTransferKind(candidate.kind);
   out.counterpart_account_id =
-    counterpartAccountId(candidate.kind, candidate.accountId, accounts);
+    counterpartAccountId(candidate.kind, candidate.accountId, accounts, candidate.merchantRaw);
 
   return { row: out, category };
 }
@@ -303,7 +303,7 @@ export async function loadAccounts(db: Db, householdId: string): Promise<Account
   try {
     const rows = await db.select(
       `accounts?household_id=eq.${q(householdId)}` +
-        `&select=id,household_id,settles_to_account_id,kind,active`,
+        `&select=id,household_id,settles_to_account_id,kind,active,label`,
     );
     return rows.map((r) => ({
       id: String(r.id),
@@ -314,6 +314,10 @@ export async function loadAccounts(db: Db, householdId: string): Promise<Account
       // account it moves money into.
       kind: r.kind == null ? undefined : String(r.kind),
       active: r.active !== false,
+      // The recipient a transfer names is a NAME, not an id, so the labels
+      // are what decide whether it moved between the household's own
+      // accounts or left the household entirely.
+      label: r.label == null ? null : String(r.label),
     }));
   } catch {
     // Only affects counterpart attribution, never whether money is counted.
@@ -494,6 +498,28 @@ export async function reconcileTransaction(
     // --- then the ledger ----------------------------------------------------
     if (decision.action === "create") {
       const accounts = await loadAccounts(db, ctx.householdId);
+
+      // A transfer that names a recipient the household has no account for
+      // is ambiguous in a way that matters: treating it as a transfer hides
+      // real money leaving, and treating it as spending counts a move
+      // between your own accounts as consumption. Only a person knows which.
+      if (candidate.kind === "transfer" &&
+          counterpartAccountId(
+            candidate.kind, candidate.accountId, accounts, candidate.merchantRaw,
+          ) === null) {
+        if (eventId) {
+          await db.patch(`transaction_events?id=eq.${q(eventId)}`, {
+            needs_review: true,
+            review_reason: "transfer_destination_unknown",
+            match_method: null,
+          });
+        }
+        return {
+          status: "held", eventId,
+          reason: "transfer_destination_unknown", suggestedExpenseId: null,
+        };
+      }
+
       const { row, category } = buildReconciledExpense(
         ctx, tx, candidate, accounts, categoryOverride,
       );
@@ -559,7 +585,11 @@ export async function reconcileTransaction(
           ? undefined : String(proposed.occurred_at_source),
         account_id: candidate.accountId,
       },
-      { counterpartAccountId: counterpartAccountId(candidate.kind, candidate.accountId, accounts) },
+      {
+        counterpartAccountId: counterpartAccountId(
+          candidate.kind, candidate.accountId, accounts, candidate.merchantRaw,
+        ),
+      },
     );
 
     if (Object.keys(patch).length) {
