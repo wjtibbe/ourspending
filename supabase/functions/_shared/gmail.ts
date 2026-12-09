@@ -267,10 +267,23 @@ export function buildWiseQuery(opts: {
   /** Override the sender terms. Accepts addresses or bare domains. */
   senders?: string[] | string | null;
 } = {}): string {
-  // 8, not 2: the job runs once daily and an occasional missed run (a dead
-  // token, a transient failure) must still be caught by the next one. Safe
-  // to widen because duplicate protection does not rely on a tight window --
-  // see the comment on GMAIL_LOOKBACK_DAYS in functions/gmail-sync/index.ts.
+  // 8 days, deliberately far wider than the interval between runs. The job
+  // runs HOURLY (see gmail_sync_cron_schedule() in
+  // 20260824100100_gmail_hourly_cron.sql), so the window is not sized for "one
+  // missed run" -- it is sized to survive a multi-day outage: an expired
+  // refresh token, a failed deploy, a project left unconfigured. Whatever the
+  // job could not see while it was down is still in range once it recovers.
+  //
+  // Safe to be this wide because duplicate protection does not rely on a tight
+  // window: layer 1 claims each Gmail message id before any work, and layers
+  // 2-4 (RFC Message-ID, external reference, fingerprint) catch anything that
+  // slips past it. An hourly run over 8 days re-sees each message ~192 times
+  // and imports it exactly once.
+  //
+  // It does NOT cover an outage longer than 8 days. Recovering from one means
+  // widening this for a single run via the GMAIL_LOOKBACK_DAYS override -- see
+  // the comment on it in functions/gmail-sync/index.ts, and the backfill
+  // procedure in RUNBOOK.md.
   const days = Number.isFinite(opts.lookbackDays) && (opts.lookbackDays as number) > 0
     ? Math.floor(opts.lookbackDays as number)
     : 8;

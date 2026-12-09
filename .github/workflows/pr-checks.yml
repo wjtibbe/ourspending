@@ -18,6 +18,36 @@ jobs:
   tests:
     name: Node tests
     runs-on: ubuntu-latest
+
+    # tests/migration-replay.test.js applies every migration to a real,
+    # throwaway PostgreSQL instance. It is the only test that executes the
+    # schema rather than reading it as text, and REQUIRE_DB below makes a
+    # missing database a failure rather than a silent skip -- otherwise the
+    # one test that can catch a broken migration would quietly stop running.
+    #
+    # 17 matches production: cleeaaqyhmevacsfjawi runs PostgreSQL 17.11,
+    # verified 2026-12-08. This was 16 until then, which is close enough for
+    # DDL but not a guarantee -- replaying on the wrong major version can
+    # miss a syntax or behaviour change that only bites in production.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      REQUIRE_DB: '1'
+
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +56,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      # The replay test shells out to psql rather than adding a Postgres
+      # driver, so the repo keeps its zero-dependency, no-build-step property.
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
 
       - name: Run test suite
         run: |

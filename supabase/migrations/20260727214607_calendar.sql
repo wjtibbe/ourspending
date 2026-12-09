@@ -162,7 +162,16 @@ revoke all on public.calendar_oauth_tokens from anon, authenticated;
 -- ============================================================
 --  4. Live sync between both phones
 -- ============================================================
-alter publication supabase_realtime add table public.calendar_events;
+-- Guarded so this file can be replayed: adding a table that is already a
+-- member of the publication raises duplicate_object. Same shape as the guard
+-- in 20260729012421_multiuser.sql.
+do $$
+begin
+  begin
+    alter publication supabase_realtime add table public.calendar_events;
+  exception when duplicate_object then null;
+  end;
+end $$;
 
 -- ============================================================
 --  5. ICS subscription feed tokens (optional — for calendar-feed function)

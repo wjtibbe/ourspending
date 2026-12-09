@@ -16,7 +16,7 @@ import { decryptToken } from "../_shared/crypto.ts";
 import { revokeToken } from "../_shared/gmail.ts";
 import { safeError } from "../_shared/import-core.ts";
 
-// Matches provider-connect's established pattern. supabase-js's
+// Matches the pattern the other gmail-* functions use. supabase-js's
 // functions.invoke() always sends apikey and x-client-info alongside
 // authorization and content-type -- omitting either from Allow-Headers
 // makes the browser's CORS preflight fail closed with no error surfaced to

@@ -4,9 +4,6 @@ No build step and no dependencies: these run the exact `.ts` modules the Edge
 Functions import, using Node's native type stripping (Node 22.6+).
 
     node --experimental-strip-types tests/categories.test.ts
-    node --experimental-strip-types tests/sync.test.ts
-    node --experimental-strip-types tests/wise-connect.test.ts
-    node --experimental-strip-types tests/wise-sync-client.test.ts
     node --experimental-strip-types tests/import-core.test.ts
     node --experimental-strip-types tests/inbound-email.test.ts
     node --experimental-strip-types tests/gmail-import.test.ts
@@ -18,43 +15,13 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/transaction-time.test.ts
     node tests/expense-display.test.js
     node tests/sync-health.test.js
+    node tests/retention-jobs.test.js
+    node tests/migration-replay.test.js     # needs PostgreSQL — see below
 
 `categories.test.ts` covers the mapping layer: multilingual aliases, MCC codes,
 resolution priority, deactivated household categories, and the guarantee that
 an unknown value always lands on an existing app category rather than inventing
 one.
-
-`sync.test.ts` drives `_shared/sync.ts` — the same core used by both the hourly
-cron job and the "Sync now" button — against a fake PostgREST and a fake Wise
-API. It covers idempotency, the pending/reversed/cancelled/declined/failed and
-incoming skips, the balance-vs-merchant amount choice under currency
-conversion, and isolation of a failing transaction or a failing connection.
-
-`wise-connect.test.ts` drives `verifyWiseToken()` in `_shared/wise.ts` — the
-only place Connect/Reconnect checks a token — against a fake fetch. It proves
-the request is exactly `GET {base}/v1/me` with `Authorization: Bearer
-<trimmed token>`, that whitespace around a pasted token is stripped before the
-call, that `/v1/profiles`/balances/statement are never requested at connect
-time, that a 200 marks the connection `connected` (via `buildConnectionRow` in
-`provider-connect/index.ts`), that 401/403/429/5xx/network map to distinct
-`token_refused` / `token_forbidden` / `wise_rate_limited` /
-`wise_temporarily_unavailable` codes, and that nothing beyond a name and an id
-ever leaves `verifyWiseToken` — no token, no raw response, no email, phone,
-address or date of birth.
-
-`wise-sync-client.test.ts` drives `createWiseClient()` in `_shared/wise.ts` —
-the client the hourly job and "Sync now" use to actually read data — against a
-fake fetch. It proves profile listing is exactly `GET {base}/v2/profiles`
-(not `/v1/profiles`, which requires broader permissions than a plain Personal
-Access Token carries and rejected a real, confirmed-valid token), that
-`balances()`/`statement()` are unchanged, that a PERSONAL profile is accepted
-with no business-profile requirement, that 401/403/429 map to three distinct
-`WiseAuthError` codes (`invalid_token` / `insufficient_permissions` /
-`wise_rate_limited`) rather than being collapsed into one, that a 5xx or a
-network failure is deliberately NOT a `WiseAuthError` (so it maps to
-`provider_unreachable` upstream in `_shared/sync.ts`), and that Connect
-(`verifyWiseToken`, `/v1/me`) and Sync (`createWiseClient`, `/v2/profiles`)
-never cross-call each other's endpoint.
 
 `import-core.test.ts` drives `_shared/import-core.ts` — the provider-neutral
 importer shared by every input method. It proves the rules that must hold no
@@ -338,6 +305,39 @@ exact-match branches, because they never call the conversion function at all;
 a direct (unconverted) payment and a plain manual expense both behave exactly
 as they did before this module existed, with no secondary line when the
 currencies already match.
+
+`migration-replay.test.js` is the only test here that **executes** the schema
+instead of reading it. It applies every migration to a throwaway PostgreSQL
+database, applies them all a second time to prove idempotence, then asserts the
+resulting schema holds what the app uses and that a household works end to end
+through `create_household()`.
+
+It needs a database: set `DATABASE_URL`, or run as root with a local cluster
+(`pg_ctlcluster 16 main start`). With neither it SKIPS loudly — except when
+`REQUIRE_DB=1`, which CI sets, so the one test that can catch a broken
+migration can never become a silent vacuous pass.
+
+Writing it found four things nothing else could: thirteen of sixteen
+migrations could not be applied to an empty database at all (the base schema
+was never committed); `groceries.sql` and `calendar.sql` were not idempotent;
+and `create_household()` calls `gen_random_bytes` under a `search_path` that
+cannot resolve it.
+
+`retention-jobs.test.js` reads SQL rather than running it, the same way
+`transaction-time.test.ts` asserts the hourly cron contract — there is no
+Postgres here, and the shape of the file is exactly where the bug was. Both
+purge functions shipped months ago and were correct; what was missing was any
+live `cron.schedule()` for either of them, so the seven-day retention
+`email_import.sql` promises was never enforced. The tests strip comments before
+asserting, because a schedule that exists only inside a comment is the precise
+failure being prevented. They also pin the two job names, their commands, the
+staggered daily schedules, unschedule-before-schedule idempotence, that
+`pg_net` and Vault are *not* required (unlike the Gmail job these make no HTTP
+call, so demanding either would leave them uninstalled), that the installer
+stays `security definer` with a pinned `search_path` and `service_role` as its
+only grantee, and that the migration remains additive — no `drop`, no
+`truncate`, no `alter table`, and no live statement touching
+`gmail-hourly-sync`.
 
 ## Database-level verification
 

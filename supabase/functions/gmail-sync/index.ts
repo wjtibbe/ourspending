@@ -52,7 +52,7 @@ const aiClassifier: AiClassifier | null = AI_CATEGORIZATION_ENABLED && ANTHROPIC
 // _shared/email-import-core.ts, unchanged here.
 const lookbackConfigured = parseInt(Deno.env.get("GMAIL_LOOKBACK_DAYS") ?? "", 10);
 
-// Matches provider-connect's established pattern, with x-sync-secret added
+// Matches the pattern the other gmail-* functions use, with x-sync-secret added
 // for the cron caller. supabase-js's functions.invoke() ("Sync now") always
 // sends apikey and x-client-info alongside authorization and content-type --
 // omitting either from Allow-Headers makes the browser's CORS preflight fail
