@@ -29,6 +29,7 @@ import {
   type AccountRef, type CandidateEvent, type Confidence, type Decision,
   type EventKind, type Policy, type StoredEvent,
 } from "./reconciliation.ts";
+import { loadExpectations, recurringAmbiguity } from "./recurring-match.ts";
 
 /**
  * Whether imports route through the engine. Off unless RECONCILE_ENABLED is
@@ -518,6 +519,36 @@ export async function reconcileTransaction(
           status: "held", eventId,
           reason: "transfer_destination_unknown", suggestedExpenseId: null,
         };
+      }
+
+      // An ambiguous recurring match. The charge looks very much like the
+      // payment an active subscription is waiting for -- same account, same
+      // currency, the expected amount, on the expected day -- but under a
+      // merchant the rule does not know.
+      //
+      // Held rather than linked, because linking would be a guess about
+      // money and §2.4 is explicit that an ambiguous match is parked. Held
+      // rather than created, because creating it silently is how a
+      // subscription ends up recorded twice under two names.
+      if (candidate.kind === "purchase") {
+        const ambiguous = recurringAmbiguity({
+          accountId: candidate.accountId,
+          merchantRaw: candidate.merchantRaw,
+          amount: Math.abs(Number(candidate.amount.value)),
+          currency: candidate.amount.currency,
+          occurredAt: candidate.occurredAt,
+        }, await loadExpectations(db, ctx.householdId));
+        if (ambiguous && eventId) {
+          await db.patch(`transaction_events?id=eq.${q(eventId)}`, {
+            needs_review: true,
+            review_reason: "recurring_candidate",
+            match_method: null,
+          });
+          return {
+            status: "held", eventId,
+            reason: "recurring_candidate", suggestedExpenseId: null,
+          };
+        }
       }
 
       const { row, category } = buildReconciledExpense(

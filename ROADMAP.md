@@ -472,6 +472,8 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 5 | **COMPLETE** for the published formats; 4 provider CSVs need real samples | 2026-12-09 | **2077 passed, 0 failed** (+148) | CAMT.053 and MT940 from their specifications, a generic delimited reader with a confirmed mapping, preview-then-commit with new/matched/duplicate/review counts, no raw file retained. New: `tests/statement-parsing.test.ts`, `tests/statement-import.test.ts`, `STATEMENT_FORMATS.md`, `ACTIVATION.md`. See "Phase 5 progress" |
 | 7 | **COMPLETE** | 2026-12-09 | **2266 passed, 0 failed** (+189) | The control centre: integration health, activity with source and verification, statement coverage and gaps, unconfirmed transactions, possible duplicates, spending breakdown. `statement_imports` plus five read-only views, `expenses.card_id`. New: `tests/control-dashboard.test.js`, `tests/control-dashboard-schema.test.js`, `control-dashboard.js`. **Taken before Phase 6 at the owner's instruction.** See "Phase 7 progress" |
 | 6 | **COMPLETE** | 2026-12-09 | **2383 passed, 0 failed** (+117) | Recurring payments and subscriptions. Detection after three occurrences at one cadence and one price, a forecast that is structurally not an expense, missed charges and price rises surfaced. `recurring_rules` only. New: `tests/recurrence.test.js`, `tests/recurrence-schema.test.js`, `recurrence.js` |
+| 6b | **COMPLETE** | 2026-12-09 | **2482 passed, 0 failed** (+99) | The rest of the owner's Phase 6 requirements: create/edit/pause/archive, custom intervals, fixed vs variable amounts, category/account/card/member/split on the rule, expected monthly spending, and ambiguous recurring matches routed to the review queue. New: `tests/recurring-match.test.ts`, `_shared/recurring-match.ts`. See "Phase 6b progress" |
+| — | **ROADMAP COMPLETE.** Closing audit done | 2026-12-09 | **2502 passed, 0 failed** (+20) | Security sweep across all 27 tables, 9 views and every function; two findings fixed in `20261209280000_audit_hardening.sql`. New: `tests/security-audit.test.js`, `STATUS.md`. `ACTIVATION.md` consolidated to one checklist of eight steps |
 
 ### Phase 1 progress
 
@@ -609,6 +611,71 @@ instead, a classic script shared by the browser and Node, because every part
 of this phase runs in the browser against data the app already holds. No
 cron, no function, no server work — and the same file the UI uses is the one
 the tests drive.
+
+### Phase 6b progress
+
+Phase 6 shipped detection, forecasting and the no-double-count guarantee.
+The owner's requirements asked for a good deal more, and this is it.
+
+**A person can now own a subscription rather than only accept what the app
+noticed.** Create one from nothing (including before its first charge ever
+arrives, which is what `starts_on` is for and which no amount of history
+could do), edit it, pause it, archive it. `paused` and `archived` are
+different states on purpose: a paused subscription is coming back and should
+stop raising alarms meanwhile, an archived one is over and should leave the
+screen without taking its history with it. Paused rules are still LISTED --
+a paused subscription nobody remembers pausing is how a charge comes back as
+a surprise.
+
+**Custom intervals** are `interval_count` multiplying the cadence, so "every
+six weeks" and "every two years" needed no new vocabulary and no second piece
+of date arithmetic.
+
+**Fixed versus variable amounts** is the distinction that keeps the attention
+list usable. On a fixed rule a different amount is a price change and is
+surfaced. On a variable one -- an energy bill, a usage charge -- a different
+figure every month IS the amount, and calling it a price rise every month
+would be noise. The timing is still watched either way: a variable bill that
+never arrives is every bit as wrong as a fixed one that never arrives.
+
+**Expected monthly spending** is normalised through the YEAR, not by calling
+a month four weeks: a weekly charge is 52/12 a month, and four weeks a month
+undercounts by most of a payment a year. It is grouped by currency rather
+than converted, because converting a future amount at today's rate would
+state a figure the household has never been charged and will not be. And it
+is rendered in a muted card with "≈", never in the hero style the real Net
+spending figure uses -- two big numbers in the same place is how a forecast
+gets read as a fact.
+
+**Ambiguous matches now reach the existing review queue.** The realistic
+case: a subscription is known to the household by the name on its Wise email
+("NETFLIX.COM"), while the bank's own statement descriptor is "NETFLIX INTL
+BV AMSTERDAM". Same account, same amount, same day -- and nothing in the
+engine knows they are the same thing. Creating it silently is how one
+subscription ends up recorded twice under two names; linking it silently is
+a guess about money, which §2.4 forbids. So it is held with
+`review_reason = 'recurring_candidate'`, no expense is created, and the
+observation is kept so the decision is auditable.
+
+Every condition in `_shared/recurring-match.ts` exists to keep that queue
+quiet, and the one that matters most is that the rule's OWN charge is never
+ambiguous. If it were, every subscription payment would be queued every
+month and the queue would be abandoned.
+
+**One merchant key, not three.** Phase 6 had written its own normaliser,
+which differed from the engine's -- two different ideas of "the same
+merchant" in one app. All three implementations (the engine's TypeScript,
+`recurrence.js`, and `public.normalize_merchant`) are now the engine's, and
+two tests hold them together over one corpus: JS against TS in
+`recurring-match.test.ts`, SQL against JS in `recurrence-schema.test.js`.
+Transitively, all three agree.
+
+**And the month arithmetic has the same treatment.** The engine needs the
+next expected date and runs in Deno; rather than a second hand-written copy
+of the clamping rules, it reads `public.recurring_expectations`, a view
+built on `public.next_recurrence()`. A test drives that function and
+`advance()` over a grid of month ends, leap years and interval counts and
+fails if they ever part company.
 
 ### Phase 7 progress
 

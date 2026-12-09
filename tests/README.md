@@ -23,6 +23,8 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node tests/expense-display.test.js
     node tests/control-dashboard.test.js
     node tests/recurrence.test.js
+    node tests/security-audit.test.js          # needs PostgreSQL — see below
+    node --experimental-strip-types tests/recurring-match.test.ts
     node tests/control-dashboard-schema.test.js # needs PostgreSQL — see below
     node tests/recurrence-schema.test.js        # needs PostgreSQL — see below
     node tests/accounts.test.js
@@ -542,6 +544,43 @@ amount becomes the new price, and the old one is kept so the change can be
 named rather than merely flagged. And a cancelled subscription is tested to
 stop being a problem after three silent periods, because a list of real
 problems that never empties is a list nobody reads.
+
+`security-audit.test.js` is the only test here that checks the schema as a
+WHOLE rather than one feature's guarantees, and it is written as a sweep
+rather than a list of known names — so a table or function added next month
+is covered the day it appears. A hand-kept list is a list that gets
+forgotten.
+
+It asserts that every table in `public` has RLS, that every view is
+`security_invoker` (one that is not runs with its owner's rights and
+silently bypasses the RLS beneath it — a cross-household leak), that every
+function pins `search_path`, and that no function returning `trigger` is
+executable by `anon` or `authenticated`. That last sweep is what found five
+trigger functions the database linter had not named, including
+`touch_updated_at` and `record_manual_expense_edits`.
+
+It then does the end-to-end version: inserts a real expense, switches to
+`anon`, and reads fifteen tables. Not "is the grant right" but "does an
+unauthenticated client get anything", which is the only question that
+matters — and it checks the row really is there for an authorised reader, so
+the sweep cannot pass because the tables were empty.
+
+`recurring-match.test.ts` covers the one question the reconciliation engine
+asks about subscriptions: a charge it is about to record as new looks very
+much like the payment an active rule is waiting for, except the merchant is
+not the one the rule knows. Almost every assertion is about keeping that
+queue QUIET — a review queue full of coincidences is one nobody opens, and
+then the real ambiguity in it is missed too. The one that matters most is
+that the rule's own charge is never ambiguous: if it were, every
+subscription payment would be queued every month.
+
+It also holds `recurrence.js`'s merchant key to the engine's TypeScript over
+a corpus of accents, terminal numbers, smart quotes and punctuation. The SQL
+copy is held to the JavaScript in `recurrence-schema.test.js`, so
+transitively all three agree — which matters because two NEARLY identical
+normalisers would mean the app held two different ideas of "the same
+merchant", and a subscription could match an event the engine thought was a
+different shop.
 
 `recurrence-schema.test.js` proves what the comments in the migration only
 claim. "Advisory only — no expense is created automatically from a rule" is

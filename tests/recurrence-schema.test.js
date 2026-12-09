@@ -315,6 +315,185 @@ console.log("\n-- the ledger is untouched --");
     scalar(`select count(*) from public.transaction_events`), "0");
 }
 
+// =====================================================================
+console.log("\n-- the merchant key means the same thing in SQL and in JS --");
+// =====================================================================
+{
+  // Three runtimes need this rule, so there are three copies of it. Three
+  // IDENTICAL copies are fine; two NEARLY identical ones would be a disaster,
+  // because the app would hold two different ideas of "the same merchant"
+  // and a subscription could match an event the engine thought was a
+  // different shop. tests/recurring-match.test.ts holds the JavaScript to
+  // the engine's TypeScript; this holds it to the SQL.
+  const R = require("../recurrence.js");
+  const CORPUS = [
+    "NETFLIX.COM",
+    "NETFLIX 4471",
+    "netflix com",
+    "  Spotify   AB  ",
+    "ÉXITO EXPRESS",
+    "Éxito Express 1234",
+    "ALBERT HEIJN 1234 AMSTERDAM",
+    "BEA, Betaalpas HEMA 55",
+    "Café Düsseldorf",
+    "O’Brien's Bar",
+    "AMZN Mktp DE*2F4XY",
+    "Straße 9",
+    "SNCF 7",
+    "A1",
+    "123456",
+    "   ",
+    "",
+    "Ümlaut Ärger Øre",
+    "Zażółć gęślą jaźń",
+    "Tesco-Extra/Store#9",
+  ];
+  let agree = 0;
+  const differences = [];
+  CORPUS.forEach((raw) => {
+    const sql = scalar(`select public.normalize_merchant(${raw === null ? "null" :
+      "'" + raw.replace(/'/g, "''") + "'"})`);
+    const js = R.normalizeMerchant(raw);
+    if (sql === js) agree++;
+    else differences.push(`${JSON.stringify(raw)}: sql=${JSON.stringify(sql)} js=${JSON.stringify(js)}`);
+  });
+  eq("every string in the corpus normalises identically", agree, CORPUS.length);
+  check("with no differences at all", differences.length === 0, differences.join(" | "));
+
+  eq("null is the empty string in SQL too",
+    scalar(`select '[' || public.normalize_merchant(null) || ']'`), "[]");
+  eq("and in JavaScript", "[" + R.normalizeMerchant(null) + "]", "[]");
+}
+
+// =====================================================================
+console.log("\n-- and so does the next charge date --");
+// =====================================================================
+{
+  const R = require("../recurrence.js");
+  // The grid that matters: month ends, leap years, every cadence, and
+  // interval counts above one. Postgres clamps 31 January + 1 month to
+  // 28 February; what it cannot know on its own is that the subscription
+  // belongs back on the 31st in March, which next_recurrence() restores and
+  // advance() restores — and this is where two implementations would part
+  // company first.
+  const CASES = [
+    ["2026-01-15", "monthly", 1, 15],
+    ["2026-01-31", "monthly", 1, 31],
+    ["2026-02-28", "monthly", 1, 31],
+    ["2028-01-31", "monthly", 1, 31],
+    ["2028-02-29", "monthly", 1, 31],
+    ["2026-11-30", "monthly", 1, 30],
+    ["2026-12-10", "monthly", 1, 10],
+    ["2026-12-10", "monthly", 2, 10],
+    ["2026-01-31", "monthly", 3, 31],
+    ["2026-01-15", "quarterly", 1, 15],
+    ["2026-10-31", "quarterly", 1, 31],
+    ["2028-02-29", "yearly", 1, 29],
+    ["2026-01-15", "yearly", 2, 15],
+    ["2026-01-01", "weekly", 1, null],
+    ["2026-01-01", "weekly", 6, null],
+    ["2026-12-30", "weekly", 1, null],
+    ["2026-01-01", "fortnightly", 1, null],
+    ["2026-12-20", "fortnightly", 2, null],
+  ];
+  let agree = 0;
+  const differences = [];
+  CASES.forEach(([from, cadence, n, anchor]) => {
+    const sql = scalar(`select public.next_recurrence(date '${from}', '${cadence}', ${n},
+                          ${anchor === null ? "null" : anchor})::text`);
+    const js = R.advance(from, cadence, anchor, n);
+    if (sql === js) agree++;
+    else differences.push(`${from} ${cadence} x${n} @${anchor}: sql=${sql} js=${js}`);
+  });
+  eq("every case agrees", agree, CASES.length);
+  check("with no differences at all", differences.length === 0, differences.join(" | "));
+
+  eq("an unknown cadence is null in SQL, not a guess",
+    scalar(`select coalesce(public.next_recurrence(date '2026-01-01', 'daily', 1, null)::text, 'NULL')`),
+    "NULL");
+  eq("and null in JavaScript", String(R.advance("2026-01-01", "daily", null, 1)), "null");
+}
+
+// =====================================================================
+console.log("\n-- the expectation view --");
+// =====================================================================
+{
+  // A rule with a real charge behind it.
+  run(`insert into public.expenses
+         (household_id, amount_orig, currency, amount_eur, rate_used, kind, payer,
+          category, note, spent_on, created_by, verification, account_id)
+       values ('${HH1}', 13.99, 'EUR', 13.99, 1, 'shared', 0, 'other',
+               'NETFLIX.COM', date '2026-12-04', '${U1}', 'notified', '${ABN}')`);
+  run(`insert into public.recurring_rules
+         (household_id, account_id, merchant_norm, label, currency, cadence,
+          anchor_day, expected_amount, confirmed_by)
+       values ('${HH1}', '${ABN}', 'netflix com', 'NETFLIX.COM', 'EUR', 'monthly',
+               4, 13.99, '${U1}')`);
+  eq("the last real charge is found",
+    scalar(`select last_seen_on::text from public.recurring_expectations
+             where merchant_norm = 'netflix com'`), "2026-12-04");
+  eq("and the next one is a month on",
+    scalar(`select next_expected_on::text from public.recurring_expectations
+             where merchant_norm = 'netflix com'`), "2027-01-04");
+
+  // A transfer of the same amount and name must NOT count as the charge:
+  // a card bill is not a subscription payment.
+  run(`insert into public.expenses
+         (household_id, amount_orig, currency, amount_eur, rate_used, kind, payer,
+          category, note, spent_on, created_by, verification, account_id, is_transfer)
+       values ('${HH1}', 13.99, 'EUR', 13.99, 1, 'shared', 0, 'other',
+               'NETFLIX.COM', date '2027-02-04', '${U1}', 'settled', '${ABN}', true)`);
+  eq("a transfer is not read as the subscription's charge",
+    scalar(`select last_seen_on::text from public.recurring_expectations
+             where merchant_norm = 'netflix com'`), "2026-12-04");
+
+  // A rule created before its first charge expects its start date.
+  run(`insert into public.recurring_rules
+         (household_id, account_id, merchant_norm, label, currency, cadence,
+          anchor_day, expected_amount, starts_on, confirmed_by, source)
+       values ('${HH1}', '${ABN}', 'new gym', 'NEW GYM', 'EUR', 'monthly',
+               5, 35, date '2027-03-05', '${U1}', 'manual')`);
+  eq("a rule with no history expects its start date",
+    scalar(`select next_expected_on::text from public.recurring_expectations
+             where merchant_norm = 'new gym'`), "2027-03-05");
+
+  // With neither, it says nothing rather than picking a date.
+  run(`insert into public.recurring_rules
+         (household_id, account_id, merchant_norm, label, currency, cadence,
+          anchor_day, expected_amount, confirmed_by, source)
+       values ('${HH1}', '${ABN}', 'unknown thing', 'UNKNOWN', 'EUR', 'monthly',
+               9, 7, '${U1}', 'manual')`);
+  eq("with neither history nor a start date, there is no expected date",
+    scalar(`select coalesce(next_expected_on::text, 'NULL')
+              from public.recurring_expectations where merchant_norm = 'unknown thing'`),
+    "NULL");
+
+  // Dismissed and archived rules are not in the view at all: the engine
+  // reads it to decide what to ask about, and a dismissed rule must never
+  // produce a question.
+  run(`update public.recurring_rules set status = 'dismissed'
+        where merchant_norm = 'unknown thing'`);
+  eq("a dismissed rule leaves the view",
+    scalar(`select count(*) from public.recurring_expectations
+             where merchant_norm = 'unknown thing'`), "0");
+
+  eq("the other household sees none of these expectations",
+    asUser(U2, `select count(*) from public.recurring_expectations`), "0");
+  run(`reset role; reset request.jwt.claim.sub;`);
+}
+
+// =====================================================================
+console.log("\n-- the ledger is still untouched --");
+// =====================================================================
+{
+  // Two expenses were inserted ABOVE by this section's own fixtures, and
+  // not one of them came from a rule.
+  eq("exactly the fixtures this file inserted, and nothing a rule created",
+    scalar(`select count(*) from public.expenses`), "2");
+  eq("and still no transaction event",
+    scalar(`select count(*) from public.transaction_events`), "0");
+}
+
 admin(`drop database if exists ${DB}`);
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
