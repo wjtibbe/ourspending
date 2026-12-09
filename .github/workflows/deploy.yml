@@ -146,7 +146,8 @@ jobs:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
         # --yes is required: a Supabase CLI release added an interactive
-        # confirmation to `db push` against a production project, and a
+        # confirmation to BOTH `db push` and `functions deploy` against a
+        # production project (the function loop below carries it too), and a
         # GitHub runner has no terminal to answer it. Without the flag the
         # push exits 1 with "Confirmation required ... Nothing was changed"
         # and the deploy fails having applied nothing -- which is how it
@@ -182,7 +183,7 @@ jobs:
             calendar-feed
           do
             echo "::group::deploy $fn"
-            supabase functions deploy "$fn" --project-ref "$PROJECT_ID"
+            supabase functions deploy "$fn" --project-ref "$PROJECT_ID" --yes
             echo "::endgroup::"
           done
 
