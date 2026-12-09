@@ -215,8 +215,18 @@ console.log("\n-- the base schema matches production, verified 2026-12-08 --");
     def("expenses", "expenses_created_by_fkey")
       === "FOREIGN KEY (created_by) REFERENCES auth.users(id)",
     def("expenses", "expenses_created_by_fkey"));
-  check("expenses.currency is checked against EUR/USD/COP",
-    /EUR.*USD.*COP/.test(def("expenses", "expenses_currency_check")));
+  // Was `expenses_currency_check`, a hard-coded ARRAY['EUR','USD','COP'].
+  // Phase 1 (20261209120000) replaced it with a foreign key to the
+  // `currencies` registry so adding a currency is an INSERT rather than a
+  // constraint edit on a live table. The guarantee is the same or stronger:
+  // an unknown code is still refused, it is just refused by a key.
+  check("expenses.currency is a foreign key to the currency registry",
+    /REFERENCES currencies\(code\)/i.test(def("expenses", "expenses_currency_fk")),
+    def("expenses", "expenses_currency_fk"));
+  check("the hard-coded currency CHECK is gone",
+    def("expenses", "expenses_currency_check") === "");
+  check("the registry still holds exactly the three supported currencies",
+    scalar("select count(*) from public.currencies where active") === "3");
   check("expenses.kind is checked against shared/p0/p1",
     /shared.*p0.*p1/.test(def("expenses", "expenses_kind_check")));
   check("expenses.payer is checked against 0/1",

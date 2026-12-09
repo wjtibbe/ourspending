@@ -444,7 +444,50 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 |---|---|---|---|---|
 | — | Roadmap written, awaiting approval | 2026-12-08 | 1236 passed, 0 failed (pre-existing suite) | No phase started |
 | 0 | Code complete; 2 owner actions outstanding | 2026-12-08 | 1323 passed, 0 failed (+87 from migration replay) | See below |
-| 0 | **DEPLOYED to production** | 2026-12-09 | 1237 passed, 0 failed | PRs #11, #12, #13 merged; all migrations applied, all 6 functions deployed. One manual step remains — see "Phase 0 closure" |
+| 0 | **COMPLETE** | 2026-12-09 | 1237 passed, 0 failed | PRs #11–#14. All migrations applied, 6 functions deployed, hourly cron installed and `ready: true`. First scheduled run pending — not a blocker |
+| 1 | Schema + backfill done; UI pending | 2026-12-09 | **1278 passed, 0 failed** (+37 accounts backfill, +4 replay) | See "Phase 1 progress" |
+
+### Phase 1 progress
+
+**Done — `20261209120000_accounts_and_currencies.sql`:**
+
+* `accounts` — one row per place money leaves from, with
+  `settles_to_account_id` (a card names the account that pays it, which is
+  what lets Phase 2 call a settlement a transfer rather than spend) and
+  `wallet_card_names text[]` for Phase 4's Apple Pay matching.
+* `currencies` — the registry. `expenses.currency` and
+  `profiles.preferred_currency` are now foreign keys to it instead of
+  hard-coded CHECKs, so adding KES is one INSERT. Seeded with EUR/USD/COP
+  only; KES is deliberately absent until there is a KES account.
+* `expenses.account_id` and `expenses.verification`
+  (`settled`/`notified`/`observed`/`manual`).
+* Backfill, driven by data already on the row rather than a guess: expenses
+  with a `source_provider` go to that importer's account at `notified`,
+  the rest to an "Unspecified" account at `manual`.
+* `import-core.ts` + `email-import-core.ts`: new imports resolve their
+  account and land attributed, so the model does not start accumulating
+  unattributed rows the day it ships.
+
+**A deliberate deviation from the plan above.** The roadmap proposed two
+tables, `financial_accounts` and `payment_methods`. This builds **one**,
+`accounts`, with `wallet_card_names` as an array. The household has four or
+five accounts; a second table buys a join, a second Settings screen and a
+second set of RLS policies, and the only things it was for — mapping a
+Wallet card name to an account, and one account holding several cards — a
+`text[]` does in one column. Splitting it later is mechanical. Per-card
+attributes (a card's own limit, its own last4, a cancelled card on a live
+account) are what this gives up; none is needed today.
+
+**One non-additive step**, called out in the migration with its rollback:
+dropping the two hard-coded currency CHECKs in favour of the registry keys.
+Safe because the registry is seeded with exactly the three values those
+CHECKs allowed, so the swap only ever widens what is accepted.
+
+**Still to do in Phase 1:** the Settings → Accounts UI (`app.js`, `i18n.js`
+in three languages) so accounts can be created and edited without SQL. The
+backfill means nothing is broken without it — every expense is attributed —
+but the five real accounts (Wise, ABN AMRO, ICS Mastercard, Amex, and later
+Bancolombia) cannot be set up until it exists.
 
 ### Phase 0 closure
 

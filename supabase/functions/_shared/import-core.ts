@@ -163,6 +163,46 @@ export async function householdTimezone(db: Db, householdId: string): Promise<st
   }
 }
 
+/**
+ * The account an imported expense is spent from.
+ *
+ * Best-effort by design, exactly like householdTimezone above: ANY failure
+ * returns null and the caller carries on importing. That matters more here
+ * than it looks -- PostgREST rejects the WHOLE request when `select=` names
+ * a column that does not exist, so on a project where migration
+ * 20261209120000 has not been applied this query fails outright. Returning
+ * null there, rather than throwing, is what keeps the importer working on an
+ * un-migrated project instead of turning a missing column into a failed
+ * import.
+ *
+ * The label is the one 20261209120000's backfill created: source_provider
+ * with underscores replaced by spaces, title-cased ("wise_email" ->
+ * "Wise Email"). Matching on it rather than on institution keeps one account
+ * per importer, which is what the backfill produced, so new imports land in
+ * the same account the historical ones were attributed to.
+ */
+export async function resolveAccountId(
+  db: Db,
+  householdId: string,
+  sourceProvider: string | null | undefined,
+): Promise<string | null> {
+  if (!sourceProvider || !sourceProvider.trim()) return null;
+  const label = sourceProvider
+    .trim()
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  try {
+    const rows = await db.select(
+      `accounts?household_id=eq.${q(householdId)}&label=eq.${q(label)}` +
+        `&active=is.true&select=id&limit=1`,
+    );
+    const id = rows[0]?.id;
+    return typeof id === "string" && id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveImportContext(
   db: Db,
   userId: string,
@@ -268,6 +308,13 @@ export type ExpenseRow = {
 export type ImportProvenance = {
   sourceProvider?: string | null;
   conversionSource?: string | null;
+  /**
+   * The accounts row this expense is spent from, resolved by
+   * resolveAccountId(). Optional and omitted when it cannot be resolved --
+   * see buildExpenseRow, which then leaves account_id and verification off
+   * the insert entirely so an un-migrated project still imports.
+   */
+  accountId?: string | null;
 };
 
 /**
@@ -429,6 +476,18 @@ export function buildExpenseRow(
       occurred_at_source: occurred.source,
       source_provider: provenance.sourceProvider ?? null,
       conversion_source: provenance.conversionSource ?? null,
+      // Added only when the account resolved. Omitting the keys rather than
+      // writing null keeps the insert valid on a project where
+      // 20261209120000 has not been applied -- an unknown column fails the
+      // whole request, which would turn a missing migration into a failed
+      // import rather than an unattributed one.
+      //
+      // 'notified' and not 'settled': an import means the institution SAID a
+      // payment happened. Only a statement confirms it settled, which is
+      // Phase 5's job.
+      ...(provenance.accountId
+        ? { account_id: provenance.accountId, verification: "notified" }
+        : {}),
     },
   };
 }
