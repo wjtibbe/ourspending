@@ -18,6 +18,8 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/wise-phase3-templates.test.ts
     node --experimental-strip-types tests/phase3-import-paths.test.ts
     node --experimental-strip-types tests/apple-pay.test.ts
+    node --experimental-strip-types tests/statement-parsing.test.ts
+    node --experimental-strip-types tests/statement-import.test.ts
     node tests/expense-display.test.js
     node tests/accounts.test.js
     node tests/i18n.test.js
@@ -452,6 +454,35 @@ later "improving" the refusal into a locale lookup — the phone's region says
 where its owner lives, not what they just paid in. The idempotency tests pin
 the other half: the derived event id must be stable across a retry an hour
 later, and must still differ for two identical taps a minute apart.
+
+`statement-parsing.test.ts` covers the two published formats and the generic
+delimited reader. The CAMT.053 and MT940 assertions are written from the ISO
+20022 and SWIFT record structures, which is the whole reason those two are
+implemented at all and no bank's CSV layout is: a parser invented from memory
+looks finished and misreads real money. Several tests exist to stop that line
+being crossed later — `NTRF` and `NMSC` must NOT be read as transfers (they
+are SWIFT's generic codes, and Dutch banks stamp `NTRF` on ordinary card
+payments, so reading them as a between-your-own-accounts transfer would
+quietly remove real spending from every total), and `01/02/2026` must parse to
+**nothing** rather than to either of the two dates it could be.
+
+The delimited tests pin the half that is detection rather than knowledge: the
+delimiter, a suggested mapping from header names, a separate debit column,
+`1.234,56` against `1,234.56`, and a trailing minus. The mapping is a
+suggestion the preview makes a person confirm, so the tests assert what is
+suggested, not that any particular bank's header is understood.
+
+`statement-import.test.ts` drives the function's two modes against a stubbed
+database. The assertions that matter are the ones about money arriving twice:
+a statement line matching an existing Apple Pay tap **upgrades that one
+expense** to `settled` rather than becoming a second copy of it; a re-upload
+of an overlapping period reports its repeated lines as duplicates and writes
+nothing; and a line a person already corrected keeps the correction, because
+`manual_overrides` outranks the bank's confidence — the bank is authoritative
+about what it booked, not about what it meant. It also pins that the preview's
+counts are the commit's behaviour (the commit writes back the transactions the
+preview returned, so what lands is what was approved, not a re-parse of a file
+nobody saw) and that nothing is ever written to storage, a table or a log.
 
 `reconciliation-schema.test.js` covers what only PostgreSQL can promise: that
 source-level idempotency is a unique index rather than a hopeful check, that

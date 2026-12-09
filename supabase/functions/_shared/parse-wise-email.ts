@@ -529,6 +529,46 @@ const TRANSFER_RECIPIENT = /^[|\s#]*([\d.,]+\s*[A-Z]{3})\s+is now in\s+(.+?)(?:[
 const TRANSFER_AMOUNT = /Amount:\s*([\d.,]+\s*[A-Z]{3})/i;
 const TRANSFER_NUMBER = /Transfer Number:\s*#?([0-9]{4,})/i;
 const TRANSFER_FEE = /Wise fee:\s*([\d.,]+\s*[A-Z]{3})/i;
+const TRANSFER_RATE = /Rate:\s*1\s*[A-Z]{3}\s*=\s*([\d.,]+)\s*[A-Z]{3}/i;
+
+/**
+ * Whether a stated fee is ALREADY inside the stated amount, or on top of it.
+ *
+ * This is arithmetic, not a guess, and it has to be: a fee counted twice is
+ * money the household never spent, and a fee never counted is money it did.
+ *
+ * The mail states what arrived, the rate, the amount debited and the fee. So
+ * the amount the transfer itself was worth is `received / rate`, and the two
+ * readings are distinguishable:
+ *
+ *   debited == received/rate + fee   -> the fee is INSIDE the debit
+ *   debited == received/rate         -> the fee was charged separately
+ *
+ * Verified against a real Wise transfer on 2026-12-09: 880 GBP at 0.8351
+ * is 1053.77 EUR, plus a 5.59 EUR fee, and the stated Amount was 1059.36 —
+ * the fee is inside. So Wise's own template produces NO separate fee row,
+ * and this function exists so that a provider whose fee is additional does.
+ *
+ * "unknown" when the mail does not carry enough to tell. Nothing is invented
+ * from an unknown: no fee row is written.
+ */
+export type FeeDisposition = "included" | "additional" | "unknown";
+
+export function feeDisposition(
+  debited: number | null,
+  received: number | null,
+  rate: number | null,
+  fee: number | null,
+): FeeDisposition {
+  if (debited == null || received == null || rate == null || fee == null) return "unknown";
+  if (!(rate > 0) || !(fee > 0) || !(debited > 0) || !(received > 0)) return "unknown";
+  const implied = received / rate;
+  // A cent of slack: the mail rounds every figure it prints.
+  const tolerance = Math.max(0.02, debited * 0.0005);
+  if (Math.abs(debited - implied - fee) <= tolerance) return "included";
+  if (Math.abs(debited - implied) <= tolerance) return "additional";
+  return "unknown";
+}
 
 function extractTransfer(msg: InboundMessage): NormalizedTransaction | null {
   const text = messageText(msg);
@@ -542,7 +582,13 @@ function extractTransfer(msg: InboundMessage): NormalizedTransaction | null {
   if (!received || !debited || !name || name.length > 80) return null;
 
   const ref = text.match(TRANSFER_NUMBER);
-  const fee = text.match(TRANSFER_FEE);
+  const feeMatch = text.match(TRANSFER_FEE);
+  const rateMatch = text.match(TRANSFER_RATE);
+  const fee = feeMatch ? extractMoney(feeMatch[1]) : null;
+  const rate = rateMatch ? parseMoneyValue(rateMatch[1]) : null;
+  const disposition = feeDisposition(
+    debited.value, received.value, rate, fee ? fee.value : null,
+  );
 
   return {
     // The one Wise template that carries a provider reference.
@@ -562,11 +608,45 @@ function extractTransfer(msg: InboundMessage): NormalizedTransaction | null {
       template: "wise_transfer_sent",
       subject: msg.subject,
       sender: msg.from,
-      // Recorded, not imported as a second row. A fee is real spending, but
-      // inventing a transaction the mail does not describe as one is how a
-      // ledger grows rows nobody can trace back.
-      wise_fee: fee ? fee[1].trim() : null,
+      wise_fee: feeMatch ? feeMatch[1].trim() : null,
+      // Which reading the arithmetic gave. Recorded so a surprising ledger
+      // can be traced back to the sentence that produced it.
+      wise_fee_disposition: disposition,
       transfer_number: ref ? ref[1] : null,
+    },
+  };
+}
+
+/**
+ * The fee as its own transaction, when it was charged ON TOP of the amount.
+ *
+ * Returns null when the fee is already inside the debit (which is what Wise
+ * itself does) or when the mail does not say enough to tell. A fee row
+ * written in either of those cases is money the household never spent.
+ */
+export function transferFeeTransaction(
+  transfer: NormalizedTransaction,
+): NormalizedTransaction | null {
+  const meta = transfer.sourceMetadata ?? {};
+  if (meta.wise_fee_disposition !== "additional") return null;
+  const fee = typeof meta.wise_fee === "string" ? extractMoney(meta.wise_fee) : null;
+  if (!fee || !(fee.value > 0)) return null;
+
+  return {
+    // A distinct reference, so the fee and the transfer stay traceable to
+    // each other WITHOUT the matching engine treating them as the same
+    // movement -- which sharing one reference would make it do.
+    externalRef: transfer.externalRef ? transfer.externalRef + "-fee" : null,
+    occurredAt: transfer.occurredAt,
+    direction: "out",
+    status: "completed",
+    kind: "fee",
+    amount: fee,
+    merchant: "Wise fee",
+    categoryInput: { description: "Wise transfer fee" },
+    sourceMetadata: {
+      template: "wise_transfer_fee",
+      for_transfer: meta.transfer_number ?? null,
     },
   };
 }
@@ -617,7 +697,12 @@ export const wiseEmailParser: TransactionEmailParser = {
     if (refund) return { ok: true, transaction: refund };
 
     const transfer = extractTransfer(msg);
-    if (transfer) return { ok: true, transaction: transfer };
+    if (transfer) {
+      const fee = transferFeeTransaction(transfer);
+      return fee
+        ? { ok: true, transaction: transfer, additional: [fee] }
+        : { ok: true, transaction: transfer };
+    }
 
     // One per currency paid. The first is the message's transaction; the
     // rest ride along and the caller gives each its own event id.

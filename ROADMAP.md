@@ -455,6 +455,7 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 2 | **COMPLETE** | 2026-12-09 | **1629 passed, 0 failed** (+227) | `transaction_events`, the matching engine and the review queue. Deployed OFF behind `RECONCILE_ENABLED`. New: `tests/reconciliation.test.ts`, `tests/reconcile-import.test.ts`, `tests/reconciliation-schema.test.js`. See "Phase 2 progress" |
 | 3 | **COMPLETE** | 2026-12-09 | **1791 passed, 0 failed** (+162) | Wise/Gmail on the engine, four new templates read from real mail, the review-queue screen, import health, dynamic rate pairs. Still OFF. New: `tests/wise-phase3-templates.test.ts`, `tests/phase3-import-paths.test.ts`. See "Phase 3 progress" |
 | 4 | **COMPLETE** pending real-device tests | 2026-12-09 | **1929 passed, 0 failed** (+138) | Apple Pay webhook, per-person revocable tokens, Wallet-card mapping, in-app setup guide and health. Plus the four Phase-3 follow-up decisions. New: `tests/apple-pay.test.ts`, `APPLE_PAY_SETUP.md`. See "Phase 4 progress" |
+| 5 | **COMPLETE** for the published formats; 4 provider CSVs need real samples | 2026-12-09 | **2077 passed, 0 failed** (+148) | CAMT.053 and MT940 from their specifications, a generic delimited reader with a confirmed mapping, preview-then-commit with new/matched/duplicate/review counts, no raw file retained. New: `tests/statement-parsing.test.ts`, `tests/statement-import.test.ts`, `STATEMENT_FORMATS.md`, `ACTIVATION.md`. See "Phase 5 progress" |
 
 ### Phase 1 progress
 
@@ -534,6 +535,57 @@ receive it. Until that move happens, adding a currency is one INSERT for
 everything except its exchange rate, which still needs the pair in
 `households`. Phase 2 touches that write path anyway, which is where this
 belongs.
+
+### Phase 5 progress
+
+**What was implemented, and the line that was not crossed.** Two formats are
+implemented from their **published** specifications: CAMT.053 (ISO 20022) and
+MT940 (SWIFT). No bank's CSV layout is implemented, because none is published.
+Writing ABN AMRO's or Amex's column order from memory produces a parser that
+looks finished, passes tests written against the same invention, and misreads
+real money — so the four provider CSVs are named in `STATEMENT_FORMATS.md` as
+needing real anonymised samples, with the anonymisation recipe.
+
+They are not blocked in the meantime: a generic delimited reader detects the
+delimiter and columns, **suggests** a mapping from the header names, and has a
+person confirm it against the live file in the preview. ABN AMRO also offers
+CAMT.053 and MT940 downloads, which need nothing at all.
+
+`:86:` is deliberately not decoded into subfields. Dutch banks pack structured
+data in there in their own undocumented ways; it is kept as a description
+rather than taken apart by guesswork.
+
+**The classifier's one deliberate omission.** `NTRF` and `NMSC` are absent
+from the kind map. They are SWIFT's generic "transfer" and "miscellaneous"
+codes and Dutch banks stamp `NTRF` on ordinary card payments — reading them as
+a between-your-own-accounts transfer would quietly remove real spending from
+every total. Only unambiguous codes (`NCHG`, `…-FEES`, `…-CHRG`, `CCRD-CWDL`)
+plus the bank's own wording ("geldautomaat", "incasso creditcard") classify.
+An ambiguous date is treated the same way: `01/02/2026` parses to **nothing**,
+not to whichever of the two dates looked more likely.
+
+**Preview, then commit — and the file is never stored.** The upload is read in
+the browser, sent once, parsed in memory and dry-run through `reconcile()`.
+What comes back is the counts (new / matched / duplicate / review / skipped)
+and the normalised transactions. Confirming sends **those** back, so what is
+written is exactly what was approved, not a re-parse of a file nobody saw. The
+raw file is never written to storage, a table or a log, and nothing historical
+is touched: an import only ever adds, upgrades a match, or holds for review.
+
+**Statements are the only `settled` source**, which is the point of the whole
+phase: a statement line matching an Apple Pay tap and a Wise email upgrades
+that **one** expense instead of becoming a third copy of it. It still does not
+overwrite a person's edit — `manual_overrides` outranks any source's
+confidence, because the bank is authoritative about what it booked, not about
+what it meant.
+
+**Deviation from the plan.** No `statement_imports` table was created. The
+plan wanted one for per-import reversibility, but storing a filename and
+period alongside financial data earns its keep only if imports need undoing as
+a unit — and with duplicate detection working, the failure it guards against
+is a preview the person approved. Per-line reversal already exists through
+`transaction_events`. Left out rather than built speculatively; it is additive
+if Phase 7 wants it.
 
 ### Phase 4 progress
 

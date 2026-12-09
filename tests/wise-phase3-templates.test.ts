@@ -27,6 +27,7 @@
 
 import {
   wiseEmailParser, cashbackAmounts, isMarketingSender, parseCurrency, messageText,
+  feeDisposition, transferFeeTransaction,
 } from "../supabase/functions/_shared/parse-wise-email.ts";
 import { classifyNormalized } from "../supabase/functions/_shared/import-core.ts";
 import type { InboundMessage } from "../supabase/functions/_shared/inbound-types.ts";
@@ -222,6 +223,92 @@ console.log("\n-- outbound transfer --");
     check("the legacy path refuses it rather than booking it as spend",
       classifyNormalized(t).reason === "kind_needs_engine_transfer");
   }
+}
+
+console.log("\n-- the transfer fee: counted once, or not at all --");
+{
+  // ARITHMETIC, not a guess. A fee counted twice is money the household
+  // never spent; a fee never counted is money it did.
+  //
+  //   debited == received/rate + fee  -> the fee is INSIDE the debit
+  //   debited == received/rate        -> it was charged on top
+  //
+  // Verified against a real Wise transfer on 2026-12-09: 880 GBP at 0.8351
+  // is 1053.77 EUR, plus a 5.59 EUR fee, and the stated Amount was 1059.36.
+  check("Wise's own numbers say the fee is INSIDE the amount",
+    feeDisposition(1059.36, 880, 0.8351, 5.59) === "included",
+    "880/0.8351 = 1053.77, +5.59 = 1059.36 exactly");
+  check("a fee charged on top is recognised as additional",
+    feeDisposition(1053.77, 880, 0.8351, 5.59) === "additional");
+  check("numbers that fit neither reading are 'unknown'",
+    feeDisposition(2000, 880, 0.8351, 5.59) === "unknown",
+    "an unknown must never produce a fee row");
+  check("a missing figure is 'unknown', not a guess",
+    feeDisposition(null, 880, 0.8351, 5.59) === "unknown" &&
+    feeDisposition(1059.36, 880, null, 5.59) === "unknown" &&
+    feeDisposition(1059.36, 880, 0.8351, null) === "unknown");
+  check("a zero or negative rate is 'unknown' rather than a division blow-up",
+    feeDisposition(1059.36, 880, 0, 5.59) === "unknown" &&
+    feeDisposition(1059.36, 880, -1, 5.59) === "unknown");
+  check("rounding of a cent does not flip the reading",
+    feeDisposition(1059.37, 880, 0.8351, 5.59) === "included" &&
+    feeDisposition(1059.35, 880, 0.8351, 5.59) === "included",
+    "the mail rounds every figure it prints");
+
+  const real = wiseEmailParser.parse(msg(wrapped([
+    "# 880 GBP is now in Alex Example\u2019s account.",
+    "## Transfer details",
+    "Amount: 1,059.36 EUR Rate: 1 EUR = 0.8351 GBP Wise fee: 5.59 EUR Transfer Number: #2526528882",
+  ])));
+  check("so a real Wise transfer produces NO separate fee row",
+    real.ok === true && (real.additional ?? []).length === 0,
+    "the 5.59 is already in the 1,059.36; a second row would double it");
+  if (real.ok) {
+    check("but the reading is recorded, so a surprising ledger is traceable",
+      real.transaction.sourceMetadata?.wise_fee_disposition === "included" &&
+      real.transaction.sourceMetadata?.wise_fee === "5.59 EUR");
+  }
+
+  // A provider whose fee IS additional must produce one. Constructed, and
+  // labelled as constructed: no such Wise mail has been seen.
+  const additional = wiseEmailParser.parse(msg(wrapped([
+    "# 880 GBP is now in Alex Example\u2019s account.",
+    "## Transfer details",
+    "Amount: 1,053.77 EUR Rate: 1 EUR = 0.8351 GBP Wise fee: 5.59 EUR Transfer Number: #9991234",
+  ])));
+  check("a fee on TOP of the amount becomes its own transaction",
+    additional.ok === true && (additional.additional ?? []).length === 1,
+    JSON.stringify(additional));
+  if (additional.ok && additional.additional?.length) {
+    const fee = additional.additional[0];
+    check("it is a fee, outgoing, for the stated amount",
+      fee.kind === "fee" && fee.direction === "out" && fee.amount.value === 5.59 &&
+      fee.amount.currency === "EUR");
+    check("it shares the transfer's time",
+      fee.occurredAt === additional.transaction.occurredAt);
+    check("its reference is DISTINCT from the transfer's",
+      fee.externalRef === "9991234-fee" && additional.transaction.externalRef === "9991234",
+      "sharing one reference would make the engine treat them as one movement");
+    check("it names the transfer it belongs to",
+      fee.sourceMetadata?.for_transfer === "9991234");
+  }
+
+  check("an 'included' transfer yields no fee transaction directly either",
+    (() => {
+      const r = wiseEmailParser.parse(msg(wrapped([
+        "# 880 GBP is now in Alex Example\u2019s account.",
+        "Amount: 1,059.36 EUR Rate: 1 EUR = 0.8351 GBP Wise fee: 5.59 EUR Transfer Number: #1",
+      ])));
+      return r.ok === true && transferFeeTransaction(r.transaction) === null;
+    })());
+  check("a transfer with no fee line at all yields none",
+    (() => {
+      const r = wiseEmailParser.parse(msg(wrapped([
+        "# 500 EUR is now in Savings\u2019s account.",
+        "Amount: 500.00 EUR Transfer Number: #2",
+      ])));
+      return r.ok === true && (r.additional ?? []).length === 0;
+    })());
 }
 
 console.log("\n-- marketing is not a parser failure --");

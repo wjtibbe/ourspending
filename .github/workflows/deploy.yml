@@ -196,7 +196,8 @@ jobs:
             gmail-oauth-callback \
             gmail-disconnect \
             scan-receipt \
-            calendar-feed
+            calendar-feed \
+            statement-import
           do
             echo "::group::deploy $fn"
             supabase functions deploy "$fn" --project-ref "$PROJECT_ID" --yes
