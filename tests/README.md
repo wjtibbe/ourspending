@@ -17,6 +17,7 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node tests/sync-health.test.js
     node tests/retention-jobs.test.js
     node tests/migration-replay.test.js     # needs PostgreSQL — see below
+    node tests/accounts-backfill.test.js    # needs PostgreSQL — see below
 
 `categories.test.ts` covers the mapping layer: multilingual aliases, MCC codes,
 resolution priority, deactivated household categories, and the guarantee that
@@ -322,6 +323,18 @@ migrations could not be applied to an empty database at all (the base schema
 was never committed); `groceries.sql` and `calendar.sql` were not idempotent;
 and `create_household()` calls `gen_random_bytes` under a `search_path` that
 cannot resolve it.
+
+`accounts-backfill.test.js` covers Phase 1. The backfill in
+`20261209120000` runs once, at migration time, against data that is already
+there, so replaying onto an empty database proves nothing about it. This test
+applies every migration EXCEPT that one, seeds a household with a realistic
+mix of imported and hand-typed expenses, and only then applies it — the order
+production saw. It proves every expense ends up attributed, that imported rows
+are `notified` rather than `settled`, that a second application is a no-op,
+that a card can name the account that settles it but not one in another
+household, and that adding a currency is a single INSERT. The strongest
+assertion is a hash of every user-visible column of every row before and
+after: this migration must not move a cent or a date.
 
 `retention-jobs.test.js` reads SQL rather than running it, the same way
 `transaction-time.test.ts` asserts the hourly cron contract — there is no

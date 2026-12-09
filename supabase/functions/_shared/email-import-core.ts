@@ -21,8 +21,8 @@ import type { InboundMessage } from "./inbound-types.ts";
 import { fingerprint, wiseEmailParser } from "./parse-wise-email.ts";
 import { retentionExpiry, sanitizeForRetention } from "./sanitize.ts";
 import {
-  classifyNormalized, createExpense, isContextFailure, q, resolveImportContext,
-  resolveOccurredAt, safeError, type NormalizedTransaction,
+  classifyNormalized, createExpense, isContextFailure, q, resolveAccountId,
+  resolveImportContext, resolveOccurredAt, safeError, type NormalizedTransaction,
 } from "./import-core.ts";
 import { categorizeTransaction, type AiClassifier } from "./merchant-categorization.ts";
 
@@ -343,9 +343,17 @@ export async function importClaimedMessage(db: Db, params: {
       aiClassifier: params.aiClassifier ?? null,
     });
 
+    // Which account this was spent from. Best-effort: resolveAccountId
+    // returns null on any failure, including on a project where migration
+    // 20261209120000 has not been applied, and createExpense then simply
+    // omits the column. An unattributed import is a far better outcome than
+    // a failed one.
+    const accountId = await resolveAccountId(db, ctx.householdId, "wise");
+
     const result = await createExpense(db, ctx, tx, {
       sourceProvider: "wise",
       conversionSource: wiseEmailParser.provider,
+      accountId,
     }, {
       category: categorization.category,
       source: categorization.provenance,
