@@ -476,26 +476,97 @@ export function cashbackAmounts(text: string): Money[] {
   return out;
 }
 
-function extractCashback(msg: InboundMessage): NormalizedTransaction | "ambiguous" | null {
+/**
+ * One transaction per currency paid.
+ *
+ * Wise pays cashback on each currency a balance is held in, so a single mail
+ * can carry "0.82 EUR" and "1.40 USD". Each is a real movement in its own
+ * currency: summing them would be nonsense, converting them would restate
+ * them at a rate that was not applied, and keeping only one would lose money.
+ * So each becomes its own transaction with its own amount and currency, and
+ * the caller gives each its own event id.
+ */
+function extractCashback(msg: InboundMessage): NormalizedTransaction[] {
   const text = messageText(msg);
-  if (!CASHBACK_HEADING.test(text)) return null;
-  const amounts = cashbackAmounts(text);
-  if (amounts.length === 0) return null;
-  if (amounts.length > 1) return "ambiguous";
-
-  return {
+  if (!CASHBACK_HEADING.test(text)) return [];
+  return cashbackAmounts(text).map((amount) => ({
     externalRef: null,
     occurredAt: null,
-    direction: "in",
-    status: "completed",
-    kind: "cashback",
-    amount: amounts[0],
+    direction: "in" as const,
+    status: "completed" as const,
+    kind: "cashback" as const,
+    amount,
     merchant: "Wise cashback",
     categoryInput: { description: "Wise cashback" },
     sourceMetadata: {
       template: "wise_cashback",
       subject: msg.subject,
       sender: msg.from,
+      // Which of the mail's amounts this is, so the pair is legible in the
+      // ledger rather than looking like the same payment twice.
+      currency_paid: amount.currency,
+    },
+  }));
+}
+
+/** Outbound transfer:
+ *
+ *   "880 GBP is now in Manuel Maya Martínez's account."
+ *   "Amount: 1,059.36 EUR Rate: 1 EUR = 0.8351 GBP Wise fee: 5.59 EUR
+ *    Transfer Number: #2526528882"
+ *
+ * Money leaving the account to a named recipient. It is NOT consumption: it
+ * is a movement, and whether it is a movement between the household's own
+ * accounts or a payment to someone else cannot be told from the mail. The
+ * engine decides — it matches the recipient against the household's own
+ * account labels, and asks a person when it cannot.
+ *
+ * The transfer number is a genuine provider reference, which makes this the
+ * one Wise template that can be matched across sources with no window and no
+ * tolerance at all.
+ */
+const TRANSFER_RECIPIENT = /^[|\s#]*([\d.,]+\s*[A-Z]{3})\s+is now in\s+(.+?)(?:['’]s)?\s+account\.(?=\s|\n|\||$)/im;
+const TRANSFER_AMOUNT = /Amount:\s*([\d.,]+\s*[A-Z]{3})/i;
+const TRANSFER_NUMBER = /Transfer Number:\s*#?([0-9]{4,})/i;
+const TRANSFER_FEE = /Wise fee:\s*([\d.,]+\s*[A-Z]{3})/i;
+
+function extractTransfer(msg: InboundMessage): NormalizedTransaction | null {
+  const text = messageText(msg);
+  const recipient = text.match(TRANSFER_RECIPIENT);
+  const sent = text.match(TRANSFER_AMOUNT);
+  if (!recipient || !sent) return null;
+
+  const received = extractMoney(recipient[1]);
+  const debited = extractMoney(sent[1]);
+  const name = recipient[2].replace(/^[|\s#]+/, "").trim();
+  if (!received || !debited || !name || name.length > 80) return null;
+
+  const ref = text.match(TRANSFER_NUMBER);
+  const fee = text.match(TRANSFER_FEE);
+
+  return {
+    // The one Wise template that carries a provider reference.
+    externalRef: ref ? ref[1] : null,
+    occurredAt: null,
+    direction: "out",
+    status: "completed",
+    kind: "transfer",
+    // What actually left the account.
+    amount: debited,
+    // What arrived at the other end, in its own currency. Metadata, exactly
+    // like a card payment's merchant amount.
+    merchantAmount: received,
+    merchant: name,
+    categoryInput: { description: name },
+    sourceMetadata: {
+      template: "wise_transfer_sent",
+      subject: msg.subject,
+      sender: msg.from,
+      // Recorded, not imported as a second row. A fee is real spending, but
+      // inventing a transaction the mail does not describe as one is how a
+      // ledger grows rows nobody can trace back.
+      wise_fee: fee ? fee[1].trim() : null,
+      transfer_number: ref ? ref[1] : null,
     },
   };
 }
@@ -545,15 +616,15 @@ export const wiseEmailParser: TransactionEmailParser = {
     const refund = extractRefund(msg);
     if (refund) return { ok: true, transaction: refund };
 
+    const transfer = extractTransfer(msg);
+    if (transfer) return { ok: true, transaction: transfer };
+
+    // One per currency paid. The first is the message's transaction; the
+    // rest ride along and the caller gives each its own event id.
     const cashback = extractCashback(msg);
-    if (cashback === "ambiguous") {
-      return {
-        ok: false,
-        reason: "unparsed",
-        detail: "cashback_multiple_currencies",
-      };
+    if (cashback.length) {
+      return { ok: true, transaction: cashback[0], additional: cashback.slice(1) };
     }
-    if (cashback) return { ok: true, transaction: cashback };
 
     // Not a transaction at all. Marketing is the bulk of it, and saying so
     // keeps it out of the list of things that need looking at.

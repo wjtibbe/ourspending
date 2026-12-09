@@ -73,6 +73,7 @@ export type ReviewReason =
   | "unsupported_currency"
   | "missing_amount"
   | "reversal_target_not_found"
+  | "transfer_destination_unknown"
   | "stale_observed";
 
 /** The ladder of ROADMAP.md §2.2. Higher wins; mirrors confidence_rank() in SQL. */
@@ -163,6 +164,8 @@ export type AccountRef = {
   /** "payment" | "credit_card" | "ewallet" | "cash". Optional: older callers. */
   kind?: string;
   active?: boolean;
+  /** The account's display name, used to recognise a transfer's recipient. */
+  label?: string | null;
 };
 
 /**
@@ -182,6 +185,8 @@ export function counterpartAccountId(
   kind: EventKind,
   accountId: string | null,
   accounts: readonly AccountRef[],
+  /** The recipient a transfer names, when the source states one. */
+  recipient?: string | null,
 ): string | null {
   if (!accountId) return null;
   if (kind === "card_repayment") {
@@ -191,6 +196,20 @@ export function counterpartAccountId(
   if (kind === "atm_withdrawal") {
     const cash = accounts.filter((a) => a.kind === "cash" && a.active !== false);
     return cash.length === 1 ? cash[0].id : null;
+  }
+  if (kind === "transfer") {
+    // A transfer names a recipient, not an account id. It is a movement
+    // between the household's OWN accounts only when that name is one of
+    // them; a transfer to another person is money leaving the household,
+    // which is a different thing entirely and not for this function to
+    // guess at.
+    const name = (recipient ?? "").trim();
+    if (!name) return null;
+    const matches = accounts.filter((a) =>
+      a.id !== accountId && a.active !== false && a.label != null &&
+      merchantSimilarity(a.label, name) >= DEFAULT_POLICY.merchantThreshold
+    );
+    return matches.length === 1 ? matches[0].id : null;
   }
   return null;
 }

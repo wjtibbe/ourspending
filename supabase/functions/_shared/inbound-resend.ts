@@ -76,9 +76,15 @@ export async function verifySvixSignature(
     throw new InboundVerificationError("bad_secret_encoding");
   }
 
+  // importKey wants a BufferSource backed by a real ArrayBuffer. A
+  // Uint8Array may be a VIEW into a larger buffer, which newer TypeScript lib
+  // definitions model as Uint8Array<ArrayBufferLike> and refuse here. Copying
+  // into a fresh buffer is both type-correct and byte-exact, and it also
+  // removes any dependence on the view's offset being honoured.
+  const keyBuffer = new Uint8Array(keyBytes).buffer;
   const key = await crypto.subtle.importKey(
     "raw",
-    keyBytes,
+    keyBuffer,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],

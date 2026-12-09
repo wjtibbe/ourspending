@@ -394,6 +394,33 @@ export async function importClaimedMessage(db: Db, params: {
         externalRef: tx.externalRef,
       }, override);
 
+      // Wise's cashback mail pays one amount per currency held, and each is
+      // a real movement in its own currency. Each gets its own event id
+      // derived from this ledger row, so a retry reproduces exactly the same
+      // ids and none of them is imported twice.
+      const extras = parsed.ok && parsed.additional ? parsed.additional : [];
+      for (let i = 0; i < extras.length; i++) {
+        const extra = {
+          ...extras[i],
+          receivedAt: extras[i].receivedAt ?? message.receivedAt ?? null,
+        };
+        const sub = await reconcileTransaction(db, ctx, extra, {
+          source: "wise_email",
+          sourceEventId: `${rowId}:${i + 1}`,
+          confidence: "notified",
+          kind: extra.kind,
+          holdsLock: true,
+          accountId,
+          externalRef: extra.externalRef,
+        }, override);
+        // One currency failing must not lose the others, and must not fail
+        // the message: the ledger row records the primary outcome, and a
+        // problem with an extra is visible as an unlinked event.
+        if (sub.status === "failed") {
+          await markMessage(db, rowId, { error_summary: sub.reason });
+        }
+      }
+
       if (r.status === "failed") {
         await markMessage(db, rowId, { status: "failed", error_summary: r.reason });
         return { outcome: "failed", reason: r.reason };

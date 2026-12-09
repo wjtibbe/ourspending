@@ -203,6 +203,17 @@ jobs:
             echo "::endgroup::"
           done
 
+          # apple-pay-webhook is deployed WITHOUT JWT verification: an iPhone
+          # Shortcut cannot present a user JWT. Its authenticity comes from a
+          # per-person bearer token matched against a stored SHA-256 digest,
+          # and the function refuses everything else before reading a body.
+          # Kept out of the loop above so the flag is impossible to miss when
+          # reading this file.
+          echo "::group::deploy apple-pay-webhook (no JWT)"
+          supabase functions deploy apple-pay-webhook \
+            --project-ref "$PROJECT_ID" --no-verify-jwt --yes
+          echo "::endgroup::"
+
       # Deploying never deletes anything. A function that exists in the
       # project but not in this allowlist is left exactly as it is.
       - name: Summary

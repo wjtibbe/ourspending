@@ -1,6 +1,6 @@
 # OurSpending — multi-source financial integration roadmap
 
-**Status: Phases 0–3 are COMPLETE and in production. Phase 4 is next.**
+**Status: Phases 0–4 are COMPLETE. Phase 5 (statement import) is next.**
 The reconciliation engine is deployed but switched OFF behind
 `RECONCILE_ENABLED`; see "Phase 3 progress" in the status log and RUNBOOK.md
 step 10 for the switch-on procedure and the rollback.
@@ -454,6 +454,7 @@ Future sessions: append one row per completed phase. Do not edit earlier rows.
 | 1 | **COMPLETE** | 2026-12-09 | **1402 passed, 0 failed** (+124 on the previous row) | `account_cards`, the currency/rate registry and the Settings → Accounts UI. New: `tests/i18n.test.js`. See "Phase 1 progress" |
 | 2 | **COMPLETE** | 2026-12-09 | **1629 passed, 0 failed** (+227) | `transaction_events`, the matching engine and the review queue. Deployed OFF behind `RECONCILE_ENABLED`. New: `tests/reconciliation.test.ts`, `tests/reconcile-import.test.ts`, `tests/reconciliation-schema.test.js`. See "Phase 2 progress" |
 | 3 | **COMPLETE** | 2026-12-09 | **1791 passed, 0 failed** (+162) | Wise/Gmail on the engine, four new templates read from real mail, the review-queue screen, import health, dynamic rate pairs. Still OFF. New: `tests/wise-phase3-templates.test.ts`, `tests/phase3-import-paths.test.ts`. See "Phase 3 progress" |
+| 4 | **COMPLETE** pending real-device tests | 2026-12-09 | **1929 passed, 0 failed** (+138) | Apple Pay webhook, per-person revocable tokens, Wallet-card mapping, in-app setup guide and health. Plus the four Phase-3 follow-up decisions. New: `tests/apple-pay.test.ts`, `APPLE_PAY_SETUP.md`. See "Phase 4 progress" |
 
 ### Phase 1 progress
 
@@ -533,6 +534,88 @@ receive it. Until that move happens, adding a currency is one INSERT for
 everything except its exchange rate, which still needs the pair in
 `households`. Phase 2 touches that write path anyway, which is where this
 belongs.
+
+### Phase 4 progress
+
+**The webhook.** `apple-pay-webhook`, deployed without JWT verification
+because a Shortcut cannot present one. Authenticity is a per-person bearer
+token, matched against a stored SHA-256 digest in constant time. The token is
+32 bytes of pgcrypto CSPRNG, returned **once** by the function that mints it
+and never stored in plaintext — a leak of `apple_pay_connections` must not
+hand anyone a working credential.
+
+One row per person, so Willem revoking his does not disturb Steffie's. There
+is deliberately **no INSERT policy** on the table: rows are only ever created
+by the SECURITY DEFINER function, which is what guarantees the token is
+server-generated and never chosen by a client.
+
+**Apple Pay enters at `observed`.** A tap is not a settlement. The headline
+test is the one that proves the point end to end: a tap, then the Wise email
+for the same payment an hour later, produce **one** expense, upgraded from
+`observed` to `notified`, with both observations kept and linked to it.
+
+**Verified vs assumed, kept explicit.** Apple publishes no field contract for
+the Transaction trigger, so `apple-pay-core.ts` and `APPLE_PAY_SETUP.md` both
+separate what Shortcuts documents from what has to be confirmed on a device.
+The parser accepts several field names for each value and **refuses** what it
+cannot read, with a reason the Shortcut displays — rather than assuming one
+shape and failing on the first real tap.
+
+**The currency rule has teeth here.** A Shortcut may hand over `$45.000` with
+no code. Read as USD that is forty-five thousand dollars; read as COP it is
+about ten euros. An ambiguous symbol is refused with a hint, and the phone's
+region is deliberately never consulted: it says where its owner lives, not
+what they just paid in, and a holiday is exactly when that gap appears.
+
+**Idempotency without a device id.** When the Shortcut sends no id, one is
+derived from a digest of (user, card, merchant, amount, second). Deterministic
+on purpose: a retried POST reproduces it and completes the unfinished import
+instead of creating a second expense. Two identical taps a minute apart still
+differ, because the second is in the key.
+
+**The four follow-up decisions, all implemented:**
+
+* **`inbound-email` type error fixed**, and the real gap closed: CI now
+  type-checks **every** `supabase/functions/*/index.ts` by glob rather than a
+  hand-kept list. That file was left off the old list because it is not
+  deployed, and duly drifted — a file nobody checks is a file that breaks
+  quietly.
+* **"Transfer sent" is parsed as a transfer**, with the transfer number as an
+  external reference (the one Wise template that can be matched with no
+  window and no tolerance). The recipient is matched against the household's
+  own account labels; when it matches nothing, the event goes to the review
+  queue rather than being guessed at, because calling it a transfer hides
+  real money leaving and calling it spending counts a move between your own
+  accounts as consumption.
+* **Multi-currency cashback** becomes one transaction per currency, each
+  keeping its own amount and currency, each with its own derived event id.
+  `ParseOutcome` gained an optional `additional` list; every existing parser
+  and caller is unaffected.
+* **Manual creation from the review queue**, with three-part duplicate
+  prevention: the button only appears while the event has no expense; the
+  event is **claimed first** with a filter that only matches a row still
+  waiting; and the expense is created only after that claim succeeded. The
+  claim comes first deliberately — an expense created before it could be
+  orphaned by losing the race, and an orphaned expense is money on the ledger
+  nobody can trace. It is not offered for a reversal, whose amount is the
+  shop's rather than the account's.
+
+**Two migration hazards found and fixed**, both of the same shape: a
+`create or replace view` cannot reorder columns, and a `drop constraint` /
+`add constraint` pair in an older migration silently narrows a vocabulary a
+newer one widened. Both only appear when migrations are re-run, which is
+exactly what the replay test's second pass does. The view is now dropped and
+recreated; the schema test replays **in order** from a given migration rather
+than re-applying one in isolation.
+
+**Still OFF.** `RECONCILE_ENABLED` is unset. The webhook refuses with a clear
+message while it is, because Apple Pay has no legacy path: an `observed` tap
+written by the old importer would look settled and the Wise email would
+duplicate it.
+
+**Not done, and cannot be here:** every real-device question in
+`APPLE_PAY_SETUP.md`'s checklist. RUNBOOK's new top section consolidates every
+remaining manual action into one list.
 
 ### Phase 3 progress
 

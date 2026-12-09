@@ -17,6 +17,7 @@ Functions import, using Node's native type stripping (Node 22.6+).
     node --experimental-strip-types tests/reconcile-import.test.ts
     node --experimental-strip-types tests/wise-phase3-templates.test.ts
     node --experimental-strip-types tests/phase3-import-paths.test.ts
+    node --experimental-strip-types tests/apple-pay.test.ts
     node tests/expense-display.test.js
     node tests/accounts.test.js
     node tests/i18n.test.js
@@ -437,6 +438,20 @@ booked as consumption would be precisely the error the kinds exist to
 prevent. The file also pins what each path's duplicate protection actually
 is: the ledger claim on both, plus a unique index on the engine, which is
 what makes a future source with no claim table safe.
+
+`apple-pay.test.ts` covers everything a real device cannot be asked about
+yet. Apple publishes no field contract for the Shortcuts Transaction trigger,
+so the module accepts the shapes a Shortcut can plausibly produce and refuses
+what it cannot read; the tests pin both halves of that, including a reason
+for every refusal.
+
+The assertions with the most weight are the currency ones. A Shortcut may
+send `$45.000` with no code: read as USD that is forty-five thousand dollars,
+read as COP it is about ten euros. Several tests exist only to stop someone
+later "improving" the refusal into a locale lookup — the phone's region says
+where its owner lives, not what they just paid in. The idempotency tests pin
+the other half: the derived event id must be stable across a retry an hour
+later, and must still differ for two identical taps a minute apart.
 
 `reconciliation-schema.test.js` covers what only PostgreSQL can promise: that
 source-level idempotency is a unique index rather than a hopeful check, that

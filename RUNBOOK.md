@@ -316,6 +316,63 @@ Afterwards, check `supabase/ledger_status.sql` for rows stuck at `received` or
 
 ---
 
+## THE CHECKLIST — everything only you can do
+
+Everything else is done. These are the actions that need a person, in order.
+Each links to the step that explains it.
+
+### A. Set up the real accounts (app, 10 minutes)
+
+**Settings → Accounts & cards.** Nothing below works properly until these
+exist, because an account is what an imported payment is attributed to.
+
+- [ ] **Wise** — kind *E-wallet*, currency *EUR*. One already exists from the
+      Phase 1 backfill, named "Wise Email"; rename it if you like.
+- [ ] **ABN AMRO current account** — kind *Bank account*, currency *EUR*,
+      owner *Shared* if you both use it.
+- [ ] **Cash** — kind *Cash*, currency *EUR*. **Required for ATM
+      withdrawals**: a withdrawal moves money here rather than counting as
+      spending. Without it the withdrawal is still excluded from spend, it
+      just records no destination.
+- [ ] **ICS Mastercard** — kind *Credit card*. Then set **Paid off from** to
+      the ABN AMRO account. This is what lets the monthly bill be recognised
+      as a transfer instead of being counted as spending a second time.
+- [ ] **Amex** — kind *Credit card*, **Paid off from** set the same way.
+- [ ] A **card** under each account that has one, with its owner (Willem or
+      Steffie) — and, for anything you pay with on the phone, its **Apple
+      Wallet name**.
+
+Two sanity checks once done: each credit card shows "↳ Paid off from …" under
+its name, and Settings → Apple Pay lists the Wallet names it can recognise.
+
+### B. Switch the reconciliation engine on (dashboard, 2 minutes)
+
+- [ ] Write down today's totals — the query is in **step 10**.
+- [ ] Set `RECONCILE_ENABLED = 1` in **Supabase → Project Settings → Edge
+      Functions → Secrets**.
+- [ ] Redeploy the functions, or wait for the next deploy.
+- [ ] Run the first-hour checks in **step 10**.
+
+Rollback is deleting that secret and redeploying. Nothing to migrate back.
+
+### C. Apple Pay, per phone (phone, 5 minutes each)
+
+- [ ] **Settings → Apple Pay → Set up Apple Pay on this phone.** Copy the
+      token — it is shown once.
+- [ ] Build the Shortcut automation with the five steps the screen shows.
+- [ ] **Test the connection** from the app while the token is on screen.
+- [ ] Make one real payment and confirm it appears.
+- [ ] Repeat on the second phone with that person's own token.
+
+Full detail, and the real-device checklist, in **APPLE_PAY_SETUP.md**.
+
+### D. Optional
+
+- [ ] Add a currency and its rate if you start holding one — **step 11**.
+- [ ] Glance at **Settings → Imports** once a week — **step 12**.
+
+---
+
 ## Step 10 — switching the reconciliation engine on (Phases 2–3)
 
 The engine is deployed but **off**. Nothing routes through it until

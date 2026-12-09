@@ -42,7 +42,18 @@ export interface InboundAdapter {
 }
 
 export type ParseOutcome =
-  | { ok: true; transaction: NormalizedTransaction }
+  | {
+    ok: true;
+    transaction: NormalizedTransaction;
+    /**
+     * Further transactions carried by the SAME message. Wise's cashback mail
+     * pays one amount per currency held, and each is a real movement in its
+     * own currency -- summing them would be nonsense and keeping only one
+     * would lose money. Optional, so every existing parser and every caller
+     * that ignores it behaves exactly as before.
+     */
+    additional?: NormalizedTransaction[];
+  }
   /** The parser recognised the sender but this mail is not a transaction. */
   | { ok: false; reason: "not_a_transaction"; detail: string }
   /** The parser could not read a transaction it should have been able to. */

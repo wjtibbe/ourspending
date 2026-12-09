@@ -728,5 +728,43 @@ console.log("\n-- determinism --");
     })());
 }
 
+console.log("\n-- the browser's copy of these rules agrees with the engine --");
+{
+  // accounts.js repeats isTransferKind/reducesSpending/signedAmount because
+  // the browser cannot load a Deno module. Repeated logic drifts, so the two
+  // are compared kind by kind here: a change made on one side and not the
+  // other fails this instead of quietly giving the app a different answer
+  // from the importer.
+  const { createRequire } = await import("node:module");
+  const A = createRequire(import.meta.url)("../accounts.js");
+
+  check("the browser knows the same transfer kinds",
+    [...EVENT_KINDS].filter((k: EventKind) => isTransferKind(k)).sort().join(",") ===
+      [...A.TRANSFER_KINDS].sort().join(","),
+    A.TRANSFER_KINDS.join(","));
+
+  const dirs: Array<"out" | "in"> = ["out", "in"];
+  const disagreements: string[] = [];
+  for (const k of EVENT_KINDS) {
+    for (const d of dirs) {
+      if (isTransferKind(k) !== A.isTransferEventKind(k)) {
+        disagreements.push(`isTransfer ${k}`);
+      }
+      if (reducesSpending(k, d) !== A.reducesSpendingKind(k, d)) {
+        disagreements.push(`reduces ${k}/${d}`);
+      }
+      if (signedAmount(12.5, k, d) !== A.signedForKind(12.5, k, d)) {
+        disagreements.push(`signed ${k}/${d}`);
+      }
+    }
+  }
+  check(`all ${EVENT_KINDS.length * 2} kind/direction pairs agree`,
+    disagreements.length === 0, disagreements.join(", "));
+  check("including the sign of a refund and of cashback",
+    A.signedForKind(9.99, "refund", "in") === -9.99 &&
+    A.signedForKind(0.82, "cashback", "in") === -0.82 &&
+    A.signedForKind(240, "atm_withdrawal", "out") === 240);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
