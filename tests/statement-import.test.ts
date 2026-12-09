@@ -41,8 +41,20 @@ const EXPENSE_COLUMNS = new Set([
   "kind", "payer", "category", "note", "spent_on", "created_by", "created_at",
   "merchant_amount", "merchant_currency", "had_currency_conversion",
   "amount_authority", "source_provider", "conversion_source", "occurred_at",
-  "occurred_at_source", "account_id", "verification", "is_transfer",
+  "occurred_at_source", "account_id", "card_id", "verification", "is_transfer",
   "counterpart_account_id", "manual_overrides",
+]);
+/**
+ * The coverage ledger. Listed here for the same reason the other two are:
+ * PostgREST rejects the WHOLE request when a write names a column that does
+ * not exist, so a typo in the insert would fail every commit at the last
+ * step -- after the money was already correctly in the ledger.
+ */
+const STATEMENT_IMPORT_COLUMNS = new Set([
+  "id", "household_id", "account_id", "format", "period_start", "period_end",
+  "period_source", "line_count", "new_count", "matched_count",
+  "duplicate_count", "review_count", "skipped_count", "imported_by",
+  "created_at",
 ]);
 const EVENT_COLUMNS = new Set([
   "id", "household_id", "account_id", "card_id", "source", "source_event_id",
@@ -55,6 +67,7 @@ const EVENT_COLUMNS = new Set([
 ]);
 const SCHEMA: Record<string, Set<string>> = {
   expenses: EXPENSE_COLUMNS, transaction_events: EVENT_COLUMNS,
+  statement_imports: STATEMENT_IMPORT_COLUMNS,
 };
 
 const HH = "hh-1", ACC = "acc-abn", CASH = "acc-cash", CARD = "acc-amex";

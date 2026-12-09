@@ -207,6 +207,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ok: true,
       format: parsed.format,
       account: parsed.account,
+      // The span this file covers, and whether the FILE said so or we worked
+      // it out from the rows. The commit records it, which is what later
+      // lets "imported and empty" be told apart from "never imported".
+      period: parsed.period,
       counts,
       // Everything the commit needs, so the raw file never travels again.
       transactions: rows,
@@ -273,9 +277,51 @@ Deno.serve(async (req: Request): Promise<Response> => {
       }
     }
 
+    // --- record that this period was imported -------------------------------
+    //
+    // Written AFTER the lines, and deliberately not inside a transaction with
+    // them. The two failure modes are not equal: a coverage row with no
+    // transactions behind it would claim a period had been checked when it
+    // had not, which is the lie this table exists to prevent. Transactions
+    // with no coverage row only means the dashboard understates coverage,
+    // which another upload fixes.
+    //
+    // A failure here therefore does NOT fail the import: the money is
+    // already correctly in the ledger, and refusing to report success would
+    // invite a re-upload of a statement that has already been applied.
+    let coverageRecorded = false;
+    const period = body.period as { start?: string; end?: string; source?: string } | undefined;
+    if (period && period.start && period.end && period.end >= period.start) {
+      try {
+        await db.insert("statement_imports", [{
+          household_id: ctx.householdId,
+          account_id: accountId,
+          format: String(body.format ?? "unknown").slice(0, 40),
+          period_start: period.start,
+          period_end: period.end,
+          period_source: period.source === "stated" ? "stated" : "inferred",
+          line_count: list.length,
+          new_count: results.imported,
+          matched_count: results.linked,
+          duplicate_count: results.duplicate,
+          review_count: results.held,
+          skipped_count: results.failed,
+          imported_by: userId,
+        }]);
+        coverageRecorded = true;
+      } catch {
+        // Nothing sensitive to log, and nothing for the caller to retry.
+        coverageRecorded = false;
+      }
+    }
+
     return json(200, {
       ok: true,
       results,
+      // Said plainly rather than implied. If coverage was not recorded the
+      // dashboard will keep showing the period as uncovered, and the person
+      // should know that is a reporting gap and not a missing import.
+      coverageRecorded,
       // Short, non-sensitive labels only.
       failures: failures.slice(0, 5),
     });

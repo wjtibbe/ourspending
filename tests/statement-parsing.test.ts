@@ -390,5 +390,77 @@ console.log("\n-- the entry point --");
     !junk.ok && junk.format === "unknown" && junk.reason === "unrecognised");
 }
 
+// ---------------------------------------------------------------------------
+console.log("\n-- the period a statement covers, and who says so --");
+// ---------------------------------------------------------------------------
+//
+// This is the distinction the control centre's coverage rests on. A file that
+// STATES its period lets "that week was quiet" be the bank's word. A file
+// that states nothing can only offer the span of the rows it happens to
+// contain, which says nothing about either end -- and presenting the two as
+// equal would turn a gap nobody has checked into a reassuring green line.
+{
+  // MT940 states it in the balance fields: :60F: opens on 261208 and :62F:
+  // closes on 261211.
+  const mt = parseMt940(MT940);
+  check("MT940's period comes from its opening and closing balances",
+    mt.ok && mt.period?.start === "2026-12-08" && mt.period?.end === "2026-12-11",
+    JSON.stringify(mt.ok ? mt.period : null));
+  check("and is marked as STATED by the file",
+    mt.ok && mt.period?.source === "stated");
+  // The entries run 12-09..12-11, so a stated period really is wider than
+  // the rows -- which is the whole point.
+  check("the stated period is wider than the rows it contains",
+    mt.ok && mt.period!.start < mt.transactions[0].bookedOn);
+
+  // A CAMT.053 with the ISO 20022 FrToDt header.
+  const dated = CAMT.replace("<Id>STMT-1</Id>",
+    "<Id>STMT-1</Id><FrToDt><FrDtTm>2026-12-01T00:00:00</FrDtTm>" +
+    "<ToDtTm>2026-12-31T23:59:59</ToDtTm></FrToDt>");
+  const c1 = parseCamt053(dated);
+  check("CAMT.053 reads FrToDt when the bank sends it",
+    c1.ok && c1.period?.start === "2026-12-01" && c1.period?.end === "2026-12-31",
+    JSON.stringify(c1.ok ? c1.period : null));
+  check("and marks it stated", c1.ok && c1.period?.source === "stated");
+
+  // Without it, the span of the entries — honestly labelled.
+  const c2 = parseCamt053(CAMT);
+  check("without FrToDt the period is inferred from the entries",
+    c2.ok && c2.period?.start === "2026-12-09" && c2.period?.end === "2026-12-10",
+    JSON.stringify(c2.ok ? c2.period : null));
+  check("and is marked INFERRED, not stated",
+    c2.ok && c2.period?.source === "inferred");
+
+  // Half a declared period is not one. Filling the other half in from the
+  // rows would present a guess under the bank's name.
+  const halfOnly = CAMT.replace("<Id>STMT-1</Id>",
+    "<Id>STMT-1</Id><FrToDt><FrDtTm>2026-12-01T00:00:00</FrDtTm></FrToDt>");
+  const c3 = parseCamt053(halfOnly);
+  check("one end of a declared period is not a declared period",
+    c3.ok && c3.period?.source === "inferred");
+
+  // A reversed range is not trusted either.
+  const backwards = CAMT.replace("<Id>STMT-1</Id>",
+    "<Id>STMT-1</Id><FrToDt><FrDtTm>2026-12-31T00:00:00</FrDtTm>" +
+    "<ToDtTm>2026-12-01T00:00:00</ToDtTm></FrToDt>");
+  check("nor is a backwards one",
+    (() => { const r = parseCamt053(backwards); return r.ok && r.period?.source === "inferred"; })());
+
+  // A CSV can never state a period.
+  const csv = parseStatement(
+    "Date;Amount\n2026-11-03;-5,00\n2026-11-20;-7,50", { currency: "EUR" });
+  check("a delimited file's period is always inferred",
+    csv.ok && csv.period?.source === "inferred");
+  check("from the first and last booking date in it",
+    csv.ok && csv.period?.start === "2026-11-03" && csv.period?.end === "2026-11-20",
+    JSON.stringify(csv.ok ? csv.period : null));
+  check("in sorted order, whatever order the rows arrived in",
+    (() => {
+      const r = parseStatement(
+        "Date;Amount\n2026-11-20;-7,50\n2026-11-03;-5,00", { currency: "EUR" });
+      return r.ok && r.period?.start === "2026-11-03" && r.period?.end === "2026-11-20";
+    })());
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
